@@ -87,11 +87,24 @@ float lcFogDistance(vec3 eye,vec3 dir,float endRay,vec3 ext,bool box){
     return max(0.,min(endRay,interval.y)-max(0.,interval.x));
 }
 vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFog,int first,int last,
-             int base,vec4 grid,vec4 grade,vec4 air,vec4 fx,vec4 lens){
+             int surfaces,int base,vec4 grid,vec4 grade,vec4 air,vec4 fx,vec4 lens){
     vec3 ray=p-eye;
     float distanceToEye=max(length(ray),.0001);
     vec3 dir=ray/distanceToEye;
-    vec3 result=albedo*lcEnv.x*vec3(1.,.9,.85);
+    vec3 material=vec3(0.);
+    // Probe just behind the visible face, so adjacent blocks can differ.
+    vec3 normal=dot(n,dir)>0.?-n:n;
+    for(int j=last+surfaces-1;j>=last;j--){
+        vec4 low=lcRead(j,0),high=lcRead(j,1);
+        vec3 tolerance=mix(vec3(.0001),vec3(.002),lessThan(high.xyz-low.xyz,vec3(.004)));
+        vec3 q=p-normal*.0006;
+        if(any(lessThan(q,low.xyz-tolerance))||any(greaterThan(q,high.xyz+tolerance)))continue;
+        vec4 tint=lcRead(j,2);
+        albedo*=tint.rgb;
+        material=vec3(low.w,high.w,tint.a);
+        break;
+    }
+    vec3 result=albedo*(lcEnv.x*vec3(1.,.9,.85)+material.z);
     if(grid.w>0.)result+=albedo*air.w*lcBounce(base,p/lcSize,ivec3(grid.xyz));
     float jitter=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
     vec3 mist=vec3(0.);
@@ -155,6 +168,12 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
             focus=(anim.w<0.?1.:smoothstep(-.09,.05,plane))*exp(-d*(a.w==3.?1.9:.35));
         }else glow=1.-smoothstep(.03,.1,d);
         result+=power*(albedo+.075)*focus*pow(falloff,abs(anim.w))*diffuse*visibility*anim.z;
+        if(material.y>0. && falloff>0. && visibility>0.){
+            vec3 toward=a.w==4.?-axis:-v/max(.001,length(v));
+            vec3 halfDir=(toward-dir)/max(.001,length(toward-dir));
+            float shine=pow(max(0.,dot(halfDir,normal)),mix(160.,3.,sqrt(material.x)));
+            result+=power*shine*material.y*visibility*focus*falloff*max(0.,dot(normal,toward));
+        }
         result+=power*glow*tuning.w*(a.w==3. ? albedo*.65+.08 : vec3(.75));
         if(a.w==4.)continue;
         float closest=clamp(dot(a.xyz-eye,dir),0.,distanceToEye);

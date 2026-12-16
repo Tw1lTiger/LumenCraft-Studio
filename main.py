@@ -242,7 +242,7 @@ class Studio(QMainWindow):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.7 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   0.7.1 · Java 26.4')
         self.render=None
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
@@ -286,6 +286,8 @@ class Studio(QMainWindow):
         for i,name in enumerate(lighting.TYPES):
             create_menu.addAction(icon(KINDS[i]),name).triggered.connect(lambda _,k=i:self.add(k))
         self.render_menu=self.menuBar().addMenu('Свет')
+        self.render_menu.addAction('Материал выбранного объекта…').triggered.connect(self.edit_surface)
+        self.render_menu.addAction('Материалы локации…').triggered.connect(self.choose_surface)
         self.render_menu.addAction('Создать окно по стеклу').triggered.connect(self.detect_window)
         self.render_menu.addAction('Привязать свет к выбранному объекту').triggered.connect(self.attach)
         self.render_menu.addAction('Снять привязку').triggered.connect(self.detach)
@@ -404,6 +406,7 @@ class Studio(QMainWindow):
         self.object_items=[]
         left.addWidget(self.objects, 2)
         self.objects.itemClicked.connect(self.focus_object)
+        self.objects.itemDoubleClicked.connect(lambda item,_:self.edit_surface() if item.data(0,Qt.UserRole) is not None else None)
         self.detail = label(left, 'Выберите объект в 3D')
         self.detail.setWordWrap(True)
         env=QWidget()
@@ -722,7 +725,7 @@ class Studio(QMainWindow):
         self.scrubbing=False
 
     def snapshot(self):
-        state={k:deepcopy(self.p[k]) for k in ('lights','ambient','haze','fog','sky','cameras',*lighting.ENV)}
+        state={k:deepcopy(self.p[k]) for k in ('lights','ambient','haze','fog','sky','cameras','surfaces',*lighting.ENV)}
         state['bake']=self.p['bake']
         return state,self.list.currentRow()
 
@@ -832,6 +835,7 @@ class Studio(QMainWindow):
                 names=[y['name'] for x,y in zip(a['lights'],b['lights']) if x!=y]
                 desc='Свет: '+', '.join(names)[:60]
             elif a['cameras']!=b['cameras']:desc='Ракурсы'
+            elif list(a['surfaces'].items())!=list(b['surfaces'].items()):desc='Материал'
             elif a['bake'] is not b['bake']:desc='Запекание'
             else:desc='Окружение'
             items.append(f'{i+1}. {desc}')
@@ -1069,6 +1073,14 @@ class Studio(QMainWindow):
         if isinstance(job.result,Exception):return self.error(job.result)
         self.p,self.path = job.p,job.path
         missing=job.result[2].follow(self.p['lights'])
+        surfaces=self.p['surfaces']
+        boxes=job.result[2].surface_boxes(job.result[0],surfaces)
+        for key,s in surfaces.items():
+            if key not in boxes:
+                job.result[4]['Материал остался на прежнем месте: '+s['name']]+=1
+            elif boxes[key]!=s['box']:
+                s['box']=boxes[key]
+                job.modified=True
         for name in missing:job.result[4]['Утеряна привязка: '+name]+=1
         self.remember()
         self.history.clear()
@@ -1349,6 +1361,101 @@ class Studio(QMainWindow):
             self.objects.scrollToItem(item)
             self.detail.setText(self.view.data[2][index][0]+'\n'+ '   '.join(f'{v:.2f}' for v in np.add(pos,self.p['bounds'][:3])))
         self.view.update()
+
+    def choose_surface(self):
+        if self.job:return
+        if not self.p or not self.p['surfaces']:return self.notify('Выберите объект в геометрии двойным кликом')
+        surfaces=self.p['surfaces']
+        names=[s['name']+' · '+key for key,s in surfaces.items()]
+        name,ok=QInputDialog.getItem(self,'Материалы локации','Объект',names,0,False)
+        if not ok:return
+        key=list(surfaces)[names.index(name)]
+        objects=self.view.data[2]
+        if key not in objects.ids:
+            if QMessageBox.question(self,'Материал','Объект не найден. Удалить настройку?')==QMessageBox.Yes:
+                self.record()
+                del surfaces[key]
+                self.changed()
+            return
+        i=objects.ids.index(key)
+        self.place=None
+        self.pick(i,objects[i][1])
+        self.edit_surface()
+
+    def edit_surface(self):
+        if not self.p or self.job or self.view.selected<0:return self.notify('Выберите объект в 3D или в дереве')
+        mesh,_,objects=self.view.data[:3]
+        index=self.view.selected
+        key=objects.ids[index]
+        if not key:return self.notify('У объекта нет постоянного идентификатора')
+        points=mesh[mesh[:,0,6]==index,:,:3].reshape(-1,3)
+        if not len(points):return self.notify('У объекта нет видимых поверхностей')
+        box=np.concatenate([points.min(0),points.max(0)]).tolist()
+        original=self.p['surfaces']
+        value=dict(name=objects[index][0],tint='#ffffff',glow=0.,shine=0.,roughness=.5)
+        value.update(original.get(key,{}))
+        value['box']=box
+        draft={k:v for k,v in original.items() if k!=key}
+        draft[key]=value
+        dialog=QDialog(self)
+        dialog.setWindowTitle('Материал · '+value['name'])
+        dialog.setMinimumWidth(360)
+        layout=QVBoxLayout(dialog)
+        label(layout,'Материал поверхности','heading')
+        bounds=np.array(box).reshape(2,3)+self.p['bounds'][:3]
+        label(layout,' → '.join(' / '.join(f'{v:.3f}' for v in xyz) for xyz in bounds))
+        note=label(layout,'В ZIP настройка действует на все поверхности в этой рамке. При пересечении приоритет у последней правки.')
+        note.setWordWrap(True)
+        def change(k,v):
+            value[k]=v
+            self.view.update()
+        def pick_color():
+            picker=Picker(value['tint'],dialog)
+            if picker.exec():
+                change('tint',picker.value)
+                swatch(tint,picker.value)
+        tint=button(layout,'',pick_color,'hex')
+        tint.setToolTip('Оттенок поверхности')
+        swatch(tint,value['tint'])
+        for k,name,maximum in [('glow','Свечение',8),('shine','Сила блика',2),('roughness','Шероховатость',1)]:
+            r=row(layout)
+            label(r,name).setFixedWidth(116)
+            slider=Track()
+            slider.setRange(0,maximum*100)
+            field=spin(0,maximum,.01,lambda v,param=k:change(param,v))
+            field.setFixedWidth(76)
+            slider.setValue(round(value[k]*100))
+            field.setValue(value[k])
+            slider.valueChanged.connect(lambda v,f=field:f.setValue(v/100))
+            field.valueChanged.connect(lambda v,s=slider:s.setValue(round(v*100)))
+            r.addWidget(slider,1)
+            r.addWidget(field)
+        actions=QHBoxLayout()
+        layout.addLayout(actions)
+        button(actions,'Сбросить',lambda:dialog.done(2))
+        actions.addStretch()
+        button(actions,'Отмена',dialog.reject)
+        button(actions,'Применить',dialog.accept,'gold')
+        dialog.adjustSize()
+        pos=self.side.mapToGlobal(self.side.rect().topLeft())
+        screen=self.screen().availableGeometry()
+        pos.setX(min(pos.x(),screen.right()-dialog.width()-12))
+        pos.setY(min(pos.y(),screen.bottom()-dialog.height()-36))
+        dialog.move(pos)
+        self.view.selected=-1
+        self.view.surface_preview=draft
+        self.view.update()
+        try:result=dialog.exec()
+        finally:
+            self.view.surface_preview=None
+            self.view.selected=index
+            self.view.update()
+            dialog.deleteLater()
+        if result==2:draft.pop(key)
+        if result and list(draft.items())!=list(original.items()):
+            self.record()
+            self.p['surfaces']=draft
+            self.changed()
 
     def diagnostics(self):
         if not self.p:return

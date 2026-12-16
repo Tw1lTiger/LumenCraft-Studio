@@ -375,6 +375,17 @@ class Objects(list):
         axis=0 if size[2]>1 else 2
         return (low+high)*.5,axis,min(32,max(size[0],size[2])/2),min(32,size[1]/2)
 
+    def surface_boxes(self,mesh,keys):
+        if not keys:return {}
+        # Reduce once per mesh rather than scanning all faces per material.
+        low=np.full((len(self),3),np.inf)
+        high=-low
+        ids=mesh[:,0,6].astype(int)
+        np.minimum.at(low,ids,mesh[:,:,:3].min(axis=1))
+        np.maximum.at(high,ids,mesh[:,:,:3].max(axis=1))
+        return {key:low[i].tolist()+high[i].tolist() for i,key in enumerate(self.ids)
+                if key in keys and np.isfinite(low[i]).all()}
+
     def follow(self,lights):
         missing=[]
         for light in lights:

@@ -6,8 +6,8 @@ from unittest.mock import patch
 from zipfile import ZipFile
 import moderngl
 import numpy as np
-from main import app,Studio,QTimer
-from check_packs import compile_pack
+from main import app,Studio,QTimer,Number
+from check_packs import compile_pack,sample
 import lighting,locations,scene,world
 
 
@@ -30,6 +30,7 @@ def fixture():
 def check_pack():
     p=lighting.project(world.SAMPLE,world.BOUNDS,True)
     p.update(bloom=1.2,aperture=8.,focus=2.4)
+    p['surfaces']['test']=dict(name='Полка',box=[0,0,0,1,1,2],tint='#ff0000',glow=3.,shine=.3,roughness=.25)
     with TemporaryDirectory() as tmp:
         dest=Path(tmp)/'lens.zip'
         lighting.export(p,world.JARS[0],dest)
@@ -37,6 +38,17 @@ def check_pack():
         with ZipFile(dest) as pack:
             ctx=moderngl.create_standalone_context()
             compile_pack(ctx,pack,world.JARS[0])
+            p.update(lights=[],ambient=0.,haze=0.)
+            assert sample(ctx,p,p['bounds'][:3])[0]>60
+            assert sample(ctx,p,[p['bounds'][0]+2,*p['bounds'][1:3]])==bytes(3)
+            p['surfaces']['overlap']=dict(p['surfaces']['test'],tint='#00ff00')
+            red,green,_=sample(ctx,p,p['bounds'][:3])
+            assert red==0 and green>60
+            other=lighting.location(p)
+            other['bounds']=[v+100 for v in p['bounds']]
+            other['surfaces']={'blue':dict(p['surfaces']['test'],tint='#0000ff')}
+            p['locations'].append(other)
+            assert sample(ctx,p,other['bounds'][:3])[2]>60
             ctx.release()
 
 
@@ -72,7 +84,23 @@ def run():
         p['camera'][3]+=15
         v.grabFramebuffer()
         assert not np.array_equal(before,data[0][-1,:,:3])
-        print('PASS: Text Display, tree, animated water, glass, bloom, depth, ZIP and shaders')
+        v.selected=0
+        def change(result):
+            dialog=application.activeModalWidget()
+            dialog.findChildren(Number)[0].setValue(2.)
+            dialog.done(result)
+        for result in (0,1):
+            QTimer.singleShot(50,lambda r=result:change(r))
+            studio.edit_surface()
+            assert bool(p['surfaces'])==bool(result) and v.surface_preview is None
+        key=data[2].ids[0]
+        assert p['surfaces'][key]['glow']==2.
+        assert data[2].surface_boxes(data[0],{key})[key]==p['surfaces'][key]['box']
+        studio.undo()
+        assert not p['surfaces']
+        studio.redo()
+        assert key in p['surfaces']
+        print('PASS: Text Display, tree, water, glass, materials, history, optics, ZIP and shaders')
         application.exit(0)
     except Exception:
         application.exit(1)

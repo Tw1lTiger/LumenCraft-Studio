@@ -91,6 +91,7 @@ class View(QOpenGLWidget):
         self.animation.timeout.connect(self.update)
         self.orbit=None
         self.split=0
+        self.surface_preview=None
         self.measure=False
         self.prepass=True
         self.frame_start=time.perf_counter()
@@ -234,10 +235,12 @@ class View(QOpenGLWidget):
         if lens:self.lens.begin(ctx.viewport[2:])
         ctx.clear(*lighting.rgb(self.project['sky']),alpha=1.)
         prog=self.program
-        n,data=lighting.params(self.project)
+        project=self.project if self.surface_preview is None else dict(self.project,surfaces=self.surface_preview)
+        n,data=lighting.params(project)
         if self.adaptive.isActive() or self.handles.drag:
             data['lcFx'][0]=min(8,data['lcFx'][0])
         prog['lcCount'].value=n
+        prog['lcSurfaces'].value=len(project['surfaces'])
         for k in ('lcSize','lcEnv','lcFog','lcGrid','lcGrade','lcAir','lcFx'):
             prog[k].value=tuple(map(float,data[k]))
         prog['lcScreen'].value=(self.width()*d,self.height()*d)
@@ -265,7 +268,7 @@ class View(QOpenGLWidget):
             self.atlas.filter=gl.NEAREST,gl.NEAREST
             self.baked=atlas
         self.atlas.use(2)
-        length=lighting.STRIDE*n
+        length=lighting.STRIDE*len(data['lcA'])
         width=min(1024,limit,max(lighting.STRIDE,length))
         height=max(1,(length+width-1)//width)
         if height>limit:

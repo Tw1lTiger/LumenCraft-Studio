@@ -22,7 +22,7 @@ ENV=dict(bloom=0.,threshold=.8,focus=4.,aperture=0.,
          exposure=0.,contrast=1.,saturation=1.,warmth=0.,fog_start=.4,fog_end=192.,
          fog_height=128.,bounce=1.,steps=16,dust=0.,grain=0.,vignette=0.)
 EXTRA=dict(softness=.5,blend=.55,pulse=0.,speed=1.,emission=1.,spill=1.,falloff=1.,two_sided=False)
-LOCATION_KEYS=('bounds','ambient','haze','fog','sky','lights','camera','title','bake','cameras','dimension',*ENV)
+LOCATION_KEYS=('bounds','ambient','haze','fog','sky','lights','camera','title','bake','cameras','dimension','surfaces',*ENV)
 STRIDE=7
 WINDOW=dict(bars=True,bar_y=0.,bar_height=.13,bar_count=1)
 
@@ -67,6 +67,18 @@ def validate_location(p):
     if p['dimension'] not in ('overworld','the_nether','the_end'):raise ValueError('Неизвестное измерение')
     p.setdefault('bake',None)
     p.setdefault('cameras',{})
+    p.setdefault('surfaces',{})
+    if not isinstance(p['surfaces'],dict):raise ValueError('Неизвестный формат материалов')
+    for key,surface in p['surfaces'].items():
+        if not isinstance(key,str) or not isinstance(surface,dict) or not isinstance(surface.get('name'),str):
+            raise ValueError('Некорректный материал')
+        rgb(surface['tint'])
+        for param,maximum in [('glow',8),('shine',2),('roughness',1)]:
+            if type(surface[param]) not in (int,float) or not 0<=surface[param]<=maximum:
+                raise ValueError('Некорректный параметр материала')
+        box=surface['box']
+        if len(box)!=6 or not all(type(v) in (float,int) and abs(v)<=10000 for v in box) or any(
+                box[i]>box[i+3] for i in range(3)):raise ValueError('Неверные границы материала')
     if not isinstance(p['cameras'],dict) or any(not isinstance(c,list) or len(c)!=5 or
             not all(type(x) in (int,float) and math.isfinite(x) for x in c) for c in p['cameras'].values()):
         raise ValueError('Некорректный ракурс')
@@ -147,7 +159,8 @@ def params(p):
     dims=np.subtract(p['bounds'][3:],p['bounds'][:3])+1
     data={'lcSize':dims,'lcEnv':[p['ambient'],p['haze']],'lcFog':rgb(p['fog'])}
     active=[l for l in lights if l['enabled']]
-    for key in 'ABCDEFG':data['lc'+key]=np.zeros((len(active),4),'f4')
+    surfaces=p.get('surfaces',{})
+    for key in 'ABCDEFG':data['lc'+key]=np.zeros((len(active)+len(surfaces),4),'f4')
     atlas=bake.active(p)
     offset=int(np.prod(atlas['grid'])) if atlas else 0
     data['lcGrid']=[*atlas['grid'],atlas['resolution']] if atlas else [1,1,1,0]
@@ -168,6 +181,10 @@ def params(p):
         data['lcF'][i]=[offset,l['softness'],l['blend'],l['emission']]
         data['lcG'][i]=[l['pulse'],l['speed'],l['spill'],l['falloff']*(-1 if l['two_sided'] else 1)]
         if atlas and l['kind']<6:offset+=atlas['resolution']**2//2*(1 if l['kind'] in (2,4) else 6)
+    for i,s in enumerate(surfaces.values(),len(active)):
+        data['lcA'][i]=[*s['box'][:3],s['roughness']]
+        data['lcB'][i]=[*s['box'][3:],s['shine']]
+        data['lcC'][i]=[*rgb(s['tint']),s['glow']]
     if not all(np.isfinite(v).all() for v in data.values()):raise ValueError('Некорректные параметры света')
     return len(active),data
 
@@ -180,7 +197,7 @@ def shader(p=None):
     camera=',ivec3 cameraBlock' if p is not None else ''
     header='vec3 lcShade(vec3 albedo,vec3 p,vec3 eye'+camera+'){\n    vec3 n=normalize(cross(dFdx(p),dFdy(p)));\n'
     if p is None:
-        return '''uniform int lcCount;
+        return '''uniform int lcCount,lcSurfaces;
 uniform vec3 lcSize,lcFog;
 uniform vec2 lcEnv;
 uniform vec4 lcGrid,lcGrade,lcAir,lcFx;
@@ -198,7 +215,7 @@ vec4 lcRead(int i,int k){
 }
 '''+SHADER+header+'''
     if(any(lessThan(p,vec3(-.001)))||any(greaterThan(p,lcSize+.001)))return albedo;
-    return lcLocal(albedo,p,eye,n,lcSize,lcEnv,lcFog,0,lcCount,0,lcGrid,lcGrade,lcAir,lcFx,vec4(0.));
+    return lcLocal(albedo,p,eye,n,lcSize,lcEnv,lcFog,0,lcCount,lcSurfaces,0,lcGrid,lcGrade,lcAir,lcFx,vec4(0.));
 }
 '''
     def vec(v):return f'vec{len(v)}('+','.join(f'{t:.7f}' for t in v)+')'
@@ -219,7 +236,7 @@ vec4 lcRead(int i,int k){
         cases.append(f'''    {{
         vec3 delta=vec3(cameraBlock-{origin}),localPos=p+delta;
         if(all(greaterThanEqual(localPos,vec3(-.001))) && all(lessThanEqual(localPos,{size}+.001)))
-            return lcLocal(albedo,localPos,eye+delta,n,{size},{vec(data["lcEnv"])},{vec(data["lcFog"])},{start},{start+count},{base},{vec(data["lcGrid"])},{vec(data["lcGrade"])},{vec(data["lcAir"])},{vec(data["lcFx"])},{vec(data["lcLens"])});
+            return lcLocal(albedo,localPos,eye+delta,n,{size},{vec(data["lcEnv"])},{vec(data["lcFog"])},{start},{start+count},{len(row['surfaces'])},{base},{vec(data["lcGrid"])},{vec(data["lcGrade"])},{vec(data["lcAir"])},{vec(data["lcFx"])},{vec(data["lcLens"])});
     }}
 ''')
     table=',\n'.join(values or ['vec4(0.)'])
