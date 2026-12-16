@@ -182,6 +182,7 @@ class Studio(QMainWindow):
         work.addLayout(rail)
         self.movebtn=tool(rail,'move','Перемещение источника  ·  G',lambda:self.mode('pos'),toggle=True)
         self.rotatebtn=tool(rail,'rotate','Вращение света  ·  R',lambda:self.mode('rotate'),toggle=True)
+        self.scalebtn=tool(rail,'scale','Размер площадного света  ·  B',lambda:self.mode('scale'),toggle=True)
         self.targetbtn=tool(rail,'target','Изменить направление  ·  T',lambda:self.mode('target'),toggle=True)
         rail.addSpacing(10)
         self.snapbtn=tool(rail,'snap','Шаг ¼ блока или 15°  ·  Ctrl',self.snap,toggle=True)
@@ -217,10 +218,18 @@ class Studio(QMainWindow):
         self.color = button(r, 'Цвет света', lambda:self.tint('color'))
         self.values = {}
         self.sliders={}
+        self.rows={}
+        self.captions={}
         for k, text, lo, hi, step in [('power','Мощность',0,25,.1),('radius','Дальность',.01,128,.1),
-                                      ('width','Ширина',.001,32,.025),('volume','Луч',0,5,.05)]:
+                                      ('width','Ширина',.001,32,.025),('height','Высота',.0005,32,.025),
+                                      ('volume','Яркость луча',0,5,.05)]:
             field = spin(lo, hi, step, lambda v,key=k:self.edit(key,v))
+            if k in ('width','height'):
+                field.setDecimals(4)
+                field.setMinimum(lighting.MIN_SIZE)
             self.slider(props,text,k,field)
+            if k=='width':
+                self.link=tool(props,'chain','Связать пропорции',lambda on:self.edit('linked',on),toggle=True)
         self.transform=QWidget()
         center.addWidget(self.transform)
         tr=QVBoxLayout(self.transform)
@@ -260,7 +269,7 @@ class Studio(QMainWindow):
         QShortcut('Ctrl+Z', self, activated=self.undo)
         QShortcut('Ctrl+Y', self, activated=self.redo)
         for key,fn in [('G',lambda:self.mode('pos')),('T',lambda:self.mode('target')),('R',lambda:self.mode('rotate')),
-                       ('F',self.aim),('H',self.visibility.click)]:
+                       ('F',self.aim),('H',self.visibility.click),('B',lambda:self.mode('scale'))]:
             shortcut=QShortcut(key,self.view,activated=fn)
             shortcut.setContext(Qt.WidgetShortcut)
         self.history_state()
@@ -273,8 +282,12 @@ class Studio(QMainWindow):
             b.setText(' '+lighting.TYPES[i] if self.width()>=980 else '')
 
     def slider(self,layout,text,key,field):
-        r=row(layout)
-        label(r,text,'field').setFixedWidth(96)
+        self.rows[key]=QWidget()
+        layout.addWidget(self.rows[key])
+        r=QHBoxLayout(self.rows[key])
+        r.setContentsMargins(0,0,0,0)
+        self.captions[key]=label(r,text,'field')
+        self.captions[key].setFixedWidth(100)
         slide=QSlider(Qt.Horizontal)
         slide.setRange(0,1000)
         slide.setAccessibleName(text)
@@ -331,6 +344,8 @@ class Studio(QMainWindow):
         l=self.current()
         if not l:return
         self.syncing=True
+        if l['kind'] in lighting.AREA:
+            for k in ('width','height'):self.values[k].setValue(l[k])
         for (k,i),box in self.coords.items():box.setValue(l[k][i]+self.p['bounds'][i])
         self.syncing=False
 
@@ -341,6 +356,8 @@ class Studio(QMainWindow):
         self.view.update()
 
     def mode(self,key):
+        if key=='scale' and not self.scalebtn.isEnabled():key='pos'
+        self.scalebtn.setChecked(key=='scale')
         if key!='pos' and not self.targetbtn.isEnabled():key='pos'
         self.view.handles.mode=key
         self.movebtn.setChecked(key=='pos')
@@ -400,7 +417,7 @@ class Studio(QMainWindow):
 
     def load(self,p,path=None):
         if self.job:return
-        p.setdefault('sky','#80b5ff')
+        lighting.migrate(p)
         self.job = Loader(self)
         self.job.p,self.job.path,self.job.jar = p,path,self.jar
         self.centralWidget().setEnabled(False)
@@ -458,12 +475,23 @@ class Studio(QMainWindow):
         self.lightpanel.setEnabled(bool(l))
         self.transform.setEnabled(bool(l))
         directed=bool(l and l['kind'])
+        area=bool(l and l['kind'] in lighting.AREA)
+        self.scalebtn.setEnabled(area)
+        self.link.setVisible(area)
+        self.link.setChecked(area and l['linked'])
+        self.rows['height'].setVisible(area)
+        self.rows['width'].setVisible(directed)
+        self.rows['volume'].setVisible(bool(l and l['kind'] in (1,2)))
+        self.captions['width'].setText('Ширина' if area else 'Раскрытие')
+        self.rows['width'].setToolTip('От центра до края в блоках' if area else 'Прирост радиуса конуса на блок пути (тангенс полуугла)')
+        self.rows['height'].setToolTip('От центра до края в блоках')
         self.targetbtn.setEnabled(directed)
         self.rotatebtn.setEnabled(directed)
         self.rotatebtn.setToolTip('Вращение света  ·  R' if directed else 'Точечный источник светит во все стороны')
         self.targetpick.setEnabled(directed)
         for j in range(3):self.coords['target',j].setEnabled(directed)
-        if not directed:
+        if not directed or (not area and self.view.handles.mode=='scale'):
+            self.scalebtn.setChecked(False)
             self.view.handles.mode='pos'
             self.movebtn.setChecked(True)
             self.targetbtn.setChecked(False)
@@ -486,7 +514,7 @@ class Studio(QMainWindow):
             for box in self.coords.values():box.setValue(0)
         for k,v in self.values.items():
             if k in self.p:v.setValue(self.p[k])
-            elif l:v.setValue(l[k])
+            elif l and k in l:v.setValue(l[k])
         self.swatch(self.fog,self.p['fog'])
         self.swatch(self.sky,self.p['sky'])
         self.syncing = False
@@ -505,7 +533,11 @@ class Studio(QMainWindow):
         if k not in self.sliders or not self.sliders[k].isSliderDown():self.record()
         if k=='pos':
             target['target']=(np.subtract(target['target'],target['pos'])+v).tolist()
-        target[k] = v
+        if k in ('width','height') and target['kind'] in lighting.AREA:
+            target.update(lighting.dimensions(target,v if k=='width' else target['width'],
+                                               v if k=='height' else target['height'],k))
+            self.sync_coords()
+        else:target[k] = v
         if k=='color':self.list.currentItem().setIcon(icon(KINDS[target['kind']],v))
         self.changed()
 
@@ -623,12 +655,12 @@ class Studio(QMainWindow):
         if not name or not self.confirm():return
         try:
             p = json.loads(Path(name).read_text('utf8'))
-            if (p['version']!=1 or len(p['bounds'])!=6 or not all(type(i)==int and abs(i)<=30000000 for i in p['bounds'])
+            if (p['version'] not in (1,2) or len(p['bounds'])!=6 or not all(type(i)==int and abs(i)<=30000000 for i in p['bounds'])
                     or len(p['camera'])!=5 or not np.isfinite(p['camera']).all()
                     or any(not isinstance(l['name'],str) or type(l['kind'])!=int or
                            len(l['pos'])!=3 or len(l['target'])!=3 for l in p['lights'])):
                 raise ValueError('Неверный формат проекта')
-            lighting.params(p)
+            lighting.params(lighting.migrate(p))
             self.load(p,Path(name))
         except Exception as exc:self.error(exc)
 

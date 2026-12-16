@@ -6,6 +6,7 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 from skin import AXES, ACCENT, COAL, INK, KINDS, icon
 from scene import rotation
+import lighting
 
 ANGLES=np.linspace(0,2*math.pi,121)
 CIRCLE=np.array([np.cos(ANGLES),np.sin(ANGLES)])
@@ -44,7 +45,7 @@ class Handles(QWidget):
         if self.index<0 or self.index>=len(v.project['lights']):return marks,{},None
         light=v.project['lights'][self.index]
         target=project(light['target']) if light['kind'] else None
-        if self.mode=='rotate':return marks,{},target
+        if self.mode in ('rotate','scale'):return marks,{},target
         pivot=target if self.mode=='target' else marks.get(self.index)
         arrows={}
         if pivot is not None:
@@ -95,15 +96,42 @@ class Handles(QWidget):
             center=pivot+24*(u+v)
             yield normal,center
 
+    def frame(self):
+        if self.isHidden() or self.mode not in ('pos','scale') or self.index<0:return {}
+        light=self.view.project['lights'][self.index]
+        if light['kind'] not in lighting.AREA or not light.get('visible',True):return {}
+        n=np.subtract(light['target'],light['pos'])
+        n=n/np.linalg.norm(n) if np.linalg.norm(n)>.0001 else np.array([0.,-1.,0.])
+        r=reference(n)
+        roll=light.get('roll',0.)
+        u=r*math.cos(roll)+np.cross(n,r)*math.sin(roll)
+        basis=np.column_stack((u,np.cross(u,n)))
+        vp=self.view.matrix()
+        size=np.array([self.width(),self.height()])*.5
+        result={}
+        for x,y in ((-1,-1),(0,-1),(1,-1),(1,0),(1,1),(0,1),(-1,1),(-1,0)):
+            pos=light['pos']+basis@[x*light['width'],y*light['height']]
+            q=vp@np.r_[pos,1.]
+            if q[3]<=.02:continue
+            point=size+size*[1,-1]*q[:2]/q[3]
+            # Frozen screen derivative for each signed half-extent.
+            b=vp[:,:3]@basis*[x,y]
+            jac=(size*[1,-1])[:,None]*(b[:2]-np.outer(q[:2]/q[3],b[3]))/q[3]
+            result[x,y]=(point,jac,b[3]/q[3])
+        return result
+
     def hit(self,mouse):
         marks,arrows,target=self.layout_points()
         if self.drag:return self.drag['handle']
         origin=marks.get(self.index)
+        if origin is not None and self.mode=='scale':
+            for side,(pt,*_) in self.frame().items():
+                if np.max(abs(mouse-pt))<=8:return self.index,'size',side
         if self.mode=='rotate' and origin is not None:
             distance,axis=min((np.linalg.norm((m@CIRCLE).T+origin-mouse,axis=1).min(),i)
                               for i,m in self.rings())
             if distance<8:return (self.index,'rotate',axis)
-        pivot=origin if self.mode=='pos' else target
+        pivot=origin if self.mode=='pos' else target if self.mode=='target' else None
         if self.mode!='rotate' and pivot is not None and np.linalg.norm(mouse-pivot)<14:
             return (self.index,self.mode,None)
         if target is not None and np.linalg.norm(mouse-target)<11:return (self.index,'target',None)
@@ -114,6 +142,9 @@ class Handles(QWidget):
                 rel=mouse-pivot
                 closest=np.clip(rel@d/(d@d),.16,1+12/np.linalg.norm(d))*d
                 if np.linalg.norm(rel-closest)<9:return (self.index,self.mode,i)
+        if origin is not None and self.mode=='pos':
+            for side,(pt,*_) in self.frame().items():
+                if np.max(abs(mouse-pt))<=8:return self.index,'size',side
         for i,p in marks.items():
             if np.linalg.norm(mouse-p)<14:return (i,'pos',None)
 
@@ -122,6 +153,13 @@ class Handles(QWidget):
         v=self.view
         l=v.project['lights'][index]
         eye,f,r,u=v.basis()
+        if key=='size':
+            _,jac,depth_gradient=self.frame()[axis]
+            self.drag=dict(handle=handle,start=mouse,jac=jac,depth_gradient=depth_gradient,
+                           original={k:l[k] for k in ('width','height','legacy','linked')})
+            self.hover=handle
+            v.setCursor(Qt.ClosedHandCursor)
+            return
         base=np.array(l['pos' if key=='rotate' else key],float)
         depth=(base-eye)@f
         scale=2*math.tan(math.radians(35))/v.height()
@@ -141,6 +179,21 @@ class Handles(QWidget):
     def move(self,mouse,mods):
         d=self.drag
         index,key,axis=d['handle']
+        if key=='size':
+            src=d['original']
+            offset=mouse-d['start']
+            # Undo perspective division at the dragged point, not at the center.
+            jac=d['jac']-np.outer(offset,d['depth_gradient'])
+            delta=np.linalg.pinv(jac,rcond=.035)@offset
+            if mods & Qt.ShiftModifier:delta*=.1
+            if self.snap or mods & Qt.ControlModifier:delta=np.round(delta*4)/4
+            w=src['width']+float(delta[0]) if axis[0] else src['width']
+            h=src['height']+float(delta[1]) if axis[1] else src['height']
+            driver='height' if not axis[0] else 'width' if not axis[1] else None
+            self.view.project['lights'][index].update(lighting.dimensions(src,w,h,driver))
+            self.view.transformed.emit()
+            self.view.update()
+            return
         if key=='rotate':
             self.turn(mouse,mods)
             return
@@ -208,7 +261,7 @@ class Handles(QWidget):
         if not self.drag:return
         d,self.drag=self.drag,None
         l=self.view.project['lights'][d['handle'][0]]
-        before={k:d[k].tolist() for k in ('pos','target')}
+        before=d.get('original') or {k:d[k].tolist() for k in ('pos','target')}
         if 'roll' in d:before['roll']=d['roll']
         if cancel:l.update(before)
         self.hover=None
@@ -222,7 +275,7 @@ class Handles(QWidget):
         if not self.view.project:return
         marks,arrows,target=self.layout_points()
         origin=marks.get(self.index)
-        pivot=origin if self.mode=='pos' else target
+        pivot=origin if self.mode=='pos' else target if self.mode=='target' else None
         q=QPainter(self)
         q.setRenderHint(QPainter.Antialiasing)
         font=q.font()
@@ -232,6 +285,17 @@ class Handles(QWidget):
         def line(a,b,col,width=2):
             q.setPen(QPen(QColor(col),width))
             q.drawLine(QPointF(*a),QPointF(*b))
+        if origin is not None:
+            frame=self.frame()
+            for side,(pt,*_) in frame.items():
+                x,y=side
+                for other in ((x+1,y),(x,y+1)):
+                    if other in frame:
+                        line(pt,frame[other][0],COAL,3)
+                        line(pt,frame[other][0],ACCENT,1.5)
+            for side,(pt,*_) in frame.items():
+                q.fillRect(box(pt,6),QColor(COAL))
+                q.fillRect(box(pt,4),QColor(INK if self.hover==(self.index,'size',side) else ACCENT))
         if target is not None and origin is not None:
             for width,col in [(2,COAL),(1,ACCENT)]:
                 q.setPen(QPen(QColor(col),width,Qt.DashLine))
@@ -282,7 +346,10 @@ class Handles(QWidget):
                 q.drawText(rect,Qt.AlignCenter,'XYZ'[i])
         if self.drag:
             idx,key,axis=self.drag['handle']
-            if key=='rotate':
+            if key=='size':
+                l=self.view.project['lights'][idx]
+                text=f"{l['width']:.3f} × {l['height']:.3f}"
+            elif key=='rotate':
                 text=f"{'XYZ'[axis]}   {self.drag['shown']:+.1f}°"
             else:
                 delta=np.subtract(self.view.project['lights'][idx][key],self.drag[key])

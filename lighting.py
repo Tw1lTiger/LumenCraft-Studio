@@ -12,16 +12,50 @@ TYPES=['Точечный','Прожектор','Окно','Экран']
 COLORS=['#ffc477','#ffb454','#ffcf7d','#74baff']
 
 
-def light(kind,pos,target,name=None,power=1.8,radius=4,width=.6,volume=.55):
+AREA=(2,3)
+ASPECT={2:1.12,3:1.32}
+MIN_SIZE,MAX_SIZE=.0005,32.
+
+
+def migrate(p):
+    if p['version'] not in (1,2):raise ValueError('Неизвестная версия проекта')
+    p.setdefault('sky','#80b5ff')
+    rgb(p['sky'])
+    for l in p['lights']:
+        if l['kind'] in AREA:
+            if 'height' not in l:
+                l['height']=l['width']/ASPECT[l['kind']]
+                l['legacy']=True
+            l.setdefault('legacy',False)
+            l.setdefault('linked',False)
+            if not all(MIN_SIZE<=l[k]<=MAX_SIZE for k in ('width','height')):
+                raise ValueError('Размер источника вне диапазона')
+    p['version']=2
+    return p
+
+
+def dimensions(l,w,h,driver=None):
+    if l['linked']:
+        a,b=l['width'],l['height']
+        factor=w/a if driver=='width' else h/b if driver=='height' else (a*w+b*h)/(a*a+b*b)
+        factor=max(MIN_SIZE/min(a,b),min(MAX_SIZE/max(a,b),factor))
+        w,h=a*factor,b*factor
+    w,h=[max(MIN_SIZE,min(MAX_SIZE,x)) for x in (w,h)]
+    return dict(width=w,height=h,legacy=l['legacy'] and (w,h)==(l['width'],l['height']))
+
+
+def light(kind,pos,target,name=None,power=1.8,radius=4,width=.6,volume=.55,height=None):
+    shape=dict(height=width/ASPECT[kind] if height is None else height,
+               linked=False,legacy=False) if kind in AREA else {}
     return dict(name=name or TYPES[kind],kind=kind,pos=list(pos),target=list(target),
-                power=power,radius=radius,width=width,volume=volume,color=COLORS[kind],enabled=True)
+                power=power,radius=radius,width=width,volume=volume,color=COLORS[kind],enabled=True,**shape)
 
 
 def project(folder,bounds,sample=False):
     low=np.array(bounds[:3])
     size=np.array(bounds[3:])-low+1
     mid=size*.5
-    result=dict(version=1,world=str(folder),bounds=list(map(int,bounds)),ambient=.65,haze=.028,fog='#ffd68a',
+    result=dict(version=2,world=str(folder),bounds=list(map(int,bounds)),ambient=.65,haze=.028,fog='#ffd68a',
                 lights=[light(0,mid+[0,1,0],mid)],camera=[*(mid+[0,1,max(size)*1.1]),180.,-6.])
     if sample:
         def at(x,y,z):return (np.array([x-27,y-60,z-31])-low).tolist()
@@ -43,7 +77,8 @@ def params(p):
     lights=p['lights']
     if len(lights)>LIMIT:raise ValueError('До 8 источников в первом профиле')
     dims=np.subtract(p['bounds'][3:],p['bounds'][:3])+1
-    data={'lcSize':dims,'lcEnv':[p['ambient'],p['haze']],'lcFog':rgb(p['fog'])}
+    # Eight compatibility bits preserve the original radial spill of v1 lights.
+    data={'lcSize':dims,'lcEnv':[p['ambient'],p['haze'],0],'lcFog':rgb(p['fog'])}
     for key in 'ABCD':data['lc'+key]=np.zeros((LIMIT,4),'f4')
     active=[l for l in lights if l['enabled']]
     for i,l in enumerate(active):
@@ -53,14 +88,15 @@ def params(p):
         data['lcA'][i]=[*l['pos'],l['kind']]
         data['lcB'][i]=[*target,l['radius']]
         data['lcC'][i]=[*rgb(l['color']),l['power']]
-        data['lcD'][i]=[l['width'],l['volume'],l.get('roll',0.),0]
+        if l.get('legacy'):data['lcEnv'][2]|=1<<i
+        data['lcD'][i]=[l['width'],l['volume'],l.get('roll',0.),l.get('height',1.)]
     if not all(np.isfinite(v).all() for v in data.values()):raise ValueError('Некорректные параметры света')
     return len(active),data
 
 
 def shader(p=None):
     if p is None:
-        return ('uniform int lcCount;\nuniform vec3 lcSize,lcFog;\nuniform vec2 lcEnv;\n'+
+        return ('uniform int lcCount;\nuniform vec3 lcSize,lcFog,lcEnv;\n'+
                 ''.join(f'uniform vec4 lc{k}[{LIMIT}];\n' for k in 'ABCD')+SHADER)
     n,data=params(p)
     def vec(v):return f'vec{len(v)}('+','.join(f'{t:.7f}' for t in v)+')'

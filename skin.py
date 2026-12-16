@@ -71,6 +71,8 @@ ART = {
 }
 ART['rotate']=['....wwww....','..wwwwwwww..','.www....www.','.ww......ww.','ww.......ww.','ww.....wwwww','ww......www.','ww.......w..','.ww.........','.www....ww..','..wwwwwwww..','....wwww....']
 ART['redo']=[line[::-1] for line in ART['undo']]
+ART['chain']=['.......SSSS.','......SS..SS','.....SS....S','.....S..w..S','......ww..SS','.....ww..SS.','.SS.ww......','SS.ww..S....','S..w..SS....','S....SS.....','SS..SS......','.SSSS.......']
+ART['scale']=['.......wwwww','.........www','........ww.w','.......ww..w','......ww...w','.....ww.....','....ww......','w..ww.......','w.ww........','www.........','wwwww.......','............']
 KINDS=('lamp','spot','window','screen')
 
 @lru_cache(maxsize=80)

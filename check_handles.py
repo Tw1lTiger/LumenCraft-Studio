@@ -24,8 +24,7 @@ def run():
         s.resize(width,height)
         a.processEvents()
         assert s.width()==width and v.width()>450
-        if width==1440:s.grab().save('editor.png')
-        else:s.grab().save(str(Path(tempfile.gettempdir())/f'lumen-{width}.png'))
+        s.grab().save(str(Path(tempfile.gettempdir())/f'lumen-{width}.png'))
     def drag(p,d,mods=Qt.NoModifier,cancel=False):
         QTest.mousePress(v,Qt.LeftButton,mods,point(p))
         assert h.drag
@@ -84,7 +83,7 @@ def run():
     QTest.keyClick(v,Qt.Key_R)
     assert h.mode=='rotate'
     a.processEvents()
-    s.grab().save('rotate.png')
+    s.grab().save(str(Path(tempfile.gettempdir())/'lumen-rotate.png'))
     base=coords()
     target=h.layout_points()[2]
     assert h.hit(target)==(0,'target',None)
@@ -104,6 +103,41 @@ def run():
     s.snapbtn.click()
     QTest.keyClick(v,Qt.Key_G)
     assert h.mode=='pos'
+    for kind in lighting.AREA:
+        s.add(kind)
+        QTest.keyClick(v,Qt.Key_B)
+        assert h.mode=='scale'
+        s.values['height'].setValue(.32)
+        s.values['width'].setValue(.4)
+        for side in ((0,1),(1,0),(1,1)):
+            start=h.frame()[side][0]
+            drag(start,[24,-26])
+            w,hgt=s.current()['width'],s.current()['height']
+            assert (w!=.4,hgt!=.32)==tuple(map(bool,side))
+            assert abs(s.values['height'].value()-hgt)<.0001
+            s.undo()
+            assert s.current()['height']==.32 and s.current()['width']==.4
+            s.redo()
+            assert s.current()['height']==hgt
+            s.undo()
+        s.link.click()
+        s.values['width'].setValue(.8)
+        assert np.isclose(s.current()['height'],.64)
+        s.duplicate()
+        assert s.current()['linked'] and np.isclose(s.current()['height'],.64)
+        with tempfile.TemporaryDirectory() as tmp:
+            s.path=Path(tmp)/'shape.lumen'
+            s.save()
+            p=lighting.migrate(json.loads(s.path.read_text('utf8')))
+            assert np.isclose(lighting.params(p)[1]['lcD'][5,3],.64)
+            dest=Path(tmp)/'shape.zip'
+            lighting.export(p,s.jar,dest)
+            with ZipFile(dest) as z:
+                for name in z.namelist():
+                    if name.endswith('.fsh'):assert lighting.shader(p).encode() in z.read(name)
+        s.remove()
+        s.remove()
+        s.pick_light(0)
     s.duplicate()
     assert s.list.count()==5
     s.remove()
