@@ -212,16 +212,59 @@ class Models:
                          for side,p in CORNERS.items()])
 
 
+class Objects(list):
+    def __init__(self):
+        super().__init__()
+        self.ids=[]
+        self.centers={}
+        self.materials=[]
+
+    def window(self,index):
+        name,center,display=self[index]
+        if display or 'glass' not in name:raise ValueError('Выберите стеклянный блок в геометрии')
+        cells={tuple(np.floor(p).astype(int)) for n,p,d in self if not d and 'glass' in n}
+        def connected(axis):
+            pending=[tuple(np.floor(center).astype(int))]
+            found=set()
+            while pending:
+                cell=pending.pop()
+                if cell in found or cell not in cells:continue
+                found.add(cell)
+                for i in (axis,1):
+                    for step in (-1,1):
+                        pending.append(cell[:i]+(cell[i]+step,)+cell[i+1:])
+            return np.array(list(found))
+        plane=max((connected(0),connected(2)),key=len)
+        low,high=plane.min(0),plane.max(0)+1
+        size=high-low
+        axis=0 if size[2]>1 else 2
+        return (low+high)*.5,axis,min(32,max(size[0],size[2])/2),min(32,size[1]/2)
+
+    def follow(self,lights):
+        missing=[]
+        for light in lights:
+            if not light.get('anchor'):continue
+            center=self.centers.get(light['anchor'])
+            if center is None:
+                missing.append(light['name'])
+                continue
+            shift=np.subtract(center,light['anchor_center'])
+            if np.any(shift):
+                for key in ('pos','target'):light[key]=np.add(light[key],shift).tolist()
+                light['anchor_center']=center.copy()
+        return missing
+
+
 def load(folder,bounds,jar,packs=(),dimension='overworld'):
     world.player(folder)
     low=np.array(bounds[:3])
     high=np.array(bounds[3:])+1
     if min(high-low)<1 or max(high-low)>96 or np.prod(high-low)>65536:
         raise ValueError('Область: до 96 блоков на сторону и 65 536 блоков по объёму.')
-    objects=[]
+    objects=Objects()
     arrays=[]
     stats=Counter()
-    def add(name,faces,offset,matrix=None,display=False):
+    def add(name,faces,offset,matrix=None,display=False,identity=None):
         f=faces.copy()
         if matrix is not None:f[:,:,:3]=f[:,:,:3]@matrix.T
         f[:,:,:3]+=offset-low
@@ -229,13 +272,17 @@ def load(folder,bounds,jar,packs=(),dimension='overworld'):
         mn,mx=pos.min(0),pos.max(0)
         if display and ((mx<0).any() or (mn>high-low).any()):return
         objects.append((name,((mn+mx)/2).tolist(),display))
+        objects.ids.append(identity)
+        if identity:objects.centers[identity]=objects[-1][1]
+        objects.materials.append(set(f[:,0,5].astype(int)))
         arrays.append(np.concatenate((f,np.full((*f.shape[:2],1),len(objects)-1)),axis=2).astype('f4'))
         stats['display' if display else 'blocks']+=1
     with Assets(jar,packs) as source:
         models=Models(source)
+        for path,count in source.conflicts.items():models.issues['Замены из '+path]=count
         banners={}
         for p,key in world.blocks(folder,bounds,banners,dimension):
-            add(key[0],models.block(key,banners.get(p,())),p)
+            add(key[0],models.block(key,banners.get(p,())),p,identity='block:'+','.join(map(str,p)))
         for e in world.displays(folder,bounds,dimension):
             stats['scanned']+=1
             if e['id'].endswith('text_display'):
@@ -258,7 +305,10 @@ def load(folder,bounds,jar,packs=(),dimension='overworld'):
             else:
                 faces=models.block(key)
                 if item:p-=m@np.full(3,.5)
-            add(key[0],faces,p,m,True)
+            uid=''.join(f'{int(x)&0xffffffff:08x}' for x in e.get('UUID',()))
+            add(key[0],faces,p,m,True,uid or None)
+        names={i:str(k) for k,i in models.tex.items()}
+        objects.materials=[', '.join(names.get(i,'?') for i in sorted(ids)) for ids in objects.materials]
     if not arrays:raise ValueError('В выделении нет видимых объектов.')
     mesh=np.concatenate(arrays)
     if not np.isfinite(mesh).all():raise ValueError('Неверная трансформация в сохранении.')

@@ -5,6 +5,8 @@ Result:               dist/LumenCraft.exe
 """
 import subprocess
 import sys
+import shutil
+from zipfile import ZipFile,ZIP_DEFLATED
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -52,7 +54,18 @@ def main(dist='dist'):
     print(' '.join(command))
     subprocess.run(command, cwd=ROOT, check=True)
     exe = ROOT / dist / 'LumenCraft.exe'
+    package(exe)
     print(f'\nГотово: {exe}  ({exe.stat().st_size / 2**20:.1f} МБ)')
+
+
+def package(exe):
+    installer=exe.parent/'install.cmd'
+    shutil.copy2(ROOT/'install.cmd',installer)
+    with ZipFile(exe.parent/'LumenCraft-Windows.zip','w',ZIP_DEFLATED) as archive:
+        for path in (exe,installer,ROOT/'README.md'):
+            archive.write(path,path.name)
+        for path in (ROOT/'fonts').rglob('*.txt'):
+            archive.write(path,path.relative_to(ROOT))
 
 
 if __name__ == '__main__':

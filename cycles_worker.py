@@ -113,7 +113,7 @@ def indirect(scene,job,faces,colors):
     scene.cycles.device='CPU'
     if job['gpu']:
         prefs=bpy.context.preferences.addons['cycles'].preferences
-        for backend in ('OPTIX','CUDA','HIP','ONEAPI'):
+        for backend in ('CUDA','OPTIX','HIP','ONEAPI'):
             try:
                 prefs.compute_device_type=backend
                 prefs.refresh_devices()
@@ -125,7 +125,8 @@ def indirect(scene,job,faces,colors):
             except (TypeError,RuntimeError):continue
     bpy.context.view_layer.objects.active=room
     room.select_set(True)
-    bpy.ops.object.bake(type='DIFFUSE',pass_filter={'INDIRECT'},margin=0)
+    if 'FINISHED' not in bpy.ops.object.bake(type='DIFFUSE',pass_filter={'INDIRECT'},margin=0):
+        raise RuntimeError('Cycles bake cancelled')
     pixels=np.empty(width*width*4,dtype='f4')
     image.pixels.foreach_get(pixels)
     patches=pixels.reshape(cols,pitch,cols,pitch,4).transpose(0,2,1,3,4)

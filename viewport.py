@@ -52,6 +52,7 @@ def unit(v):return v/max(1.e-8,np.linalg.norm(v))
 
 
 class View(QOpenGLWidget):
+    metrics=Signal(str)
     lightPicked=Signal(int)
     transformed=Signal()
     committed=Signal(object)
@@ -83,6 +84,14 @@ class View(QOpenGLWidget):
         self.animation.timeout.connect(self.update)
         self.orbit=None
         self.split=0
+        self.measure=False
+        self.prepass=True
+        self.frame_start=time.perf_counter()
+        self.frames=0
+        self.adaptive=QTimer(self)
+        self.adaptive.setSingleShot(True)
+        self.adaptive.timeout.connect(self.update)
+        self.moved.connect(lambda:self.adaptive.start(160))
 
     def resizeEvent(self,e):
         super().resizeEvent(e)
@@ -119,6 +128,9 @@ class View(QOpenGLWidget):
         mesh,images=self.data[:2]
         if self.vao:
             self.vao.release()
+            self.reverse_vao.release()
+            self.order.release()
+            self.reverse_order.release()
             self.buffer.release()
             self.texture.release()
             self.vao=None
@@ -129,8 +141,13 @@ class View(QOpenGLWidget):
         self.texture=self.ctx.texture_array((64,64,len(images)),4,images.tobytes())
         self.texture.filter=gl.NEAREST,gl.NEAREST
         self.texture.repeat_x=self.texture.repeat_y=False
-        self.buffer=self.ctx.buffer(mesh[:,TRI].tobytes())
-        self.vao=self.ctx.vertex_array(self.program,[(self.buffer,'3f 3f 1f','xyz','uv','id')])
+        self.buffer=self.ctx.buffer(mesh.tobytes())
+        layout=[(self.buffer,'3f 3f 1f','xyz','uv','id')]
+        indices=(np.arange(len(mesh),dtype='u4')[:,None]*4+np.asarray(TRI,dtype='u4')).reshape(-1,3)
+        self.order=self.ctx.buffer(indices.tobytes())
+        self.reverse_order=self.ctx.buffer(indices[::-1].tobytes())
+        self.vao=self.ctx.vertex_array(self.program,layout,self.order)
+        self.reverse_vao=self.ctx.vertex_array(self.program,layout,self.reverse_order)
 
     def basis(self):
         x,y,z,az,el=self.project['camera']
@@ -163,12 +180,16 @@ class View(QOpenGLWidget):
         ctx.clear(*lighting.rgb(self.project['sky']),alpha=1.)
         prog=self.program
         n,data=lighting.params(self.project)
+        if self.adaptive.isActive() or self.handles.drag:
+            data['lcFx'][0]=min(8,data['lcFx'][0])
         prog['lcCount'].value=n
         for k in ('lcSize','lcEnv','lcFog','lcGrid','lcGrade','lcAir','lcFx'):
             prog[k].value=tuple(map(float,data[k]))
         prog['lcScreen'].value=(self.width()*d,self.height()*d)
         prog['lcTime'].value=time.monotonic()%1200
-        animate=self.lit and (self.project['dust'] or any(l['enabled'] and l['pulse'] for l in self.project['lights']))
+        animate=self.measure or self.lit and (self.project['dust'] or any(l['enabled'] and l['pulse'] for l in self.project['lights']))
+        interval=16 if self.measure else 33
+        if self.animation.interval()!=interval:self.animation.setInterval(interval)
         if animate and not self.animation.isActive():self.animation.start()
         if not animate:self.animation.stop()
         limit=ctx.info['GL_MAX_TEXTURE_SIZE']
@@ -203,7 +224,24 @@ class View(QOpenGLWidget):
         prog['splitAt'].value=self.split*self.width()*d/100
         prog['cut'].value=self.cut
         self.texture.use(0)
-        self.vao.render()
+        # Resolve the nearest non-transparent texel before evaluating the light loop.
+        if self.prepass and self.lit and n>=4:
+            prog['lit'].value=0
+            self.vao.render()
+            prog['lit'].value=1
+            ctx.depth_func='=='
+            # With equal depth the last triangle wins; preserve first-hit ordering.
+            try:self.reverse_vao.render()
+            finally:ctx.depth_func='<'
+        else:self.vao.render()
+        now=time.perf_counter()
+        elapsed=now-self.frame_start
+        self.frames+=1
+        if elapsed>=.75:
+            if self.measure:
+                self.metrics.emit(f' {self.frames/elapsed:.1f} FPS  ·  {1000*elapsed/self.frames:.1f} мс  ·  {int(data["lcFx"][0])} шагов ')
+            self.frame_start=now
+            self.frames=0
 
     def pick(self,x,y):
         if not self.data:return None

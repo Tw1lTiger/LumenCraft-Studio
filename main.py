@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+from datetime import datetime
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -241,7 +242,7 @@ class Studio(QMainWindow):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.6 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   0.6.1 · Java 26.4')
         self.render=None
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
@@ -258,6 +259,7 @@ class Studio(QMainWindow):
         self.recent=self.settings.value('recent',[],type=list)
         for title,actions in [
             ('Файл',[('Область мира…',self.region),('Открыть проект…',self.open),
+                     ('Миры и проекты…',self.library),
                      ('Недавние проекты…',self.open_recent),('Восстановить автосохранение…',self.recover),
                      ('Перечитать мир',self.reload_world),
                      ('Локации и ресурс-паки…',self.assembly),
@@ -265,6 +267,7 @@ class Studio(QMainWindow):
                      ('Копия мира с resources.zip…',self.copy_world),
                      ('Сохранить',self.save),('Сохранить как…',lambda:self.save(True)),('Собрать ZIP…',self.export)]),
             ('Правка',[('Отменить изменение света',self.undo),('Повторить',self.redo),
+                       ('История изменений…',self.timeline),
                        ('Назначить группу…',self.group_lights),('Выделить группу…',self.select_group),
                        ('Включить выделенные',lambda:self.batch('enabled',True)),
                        ('Выключить выделенные',lambda:self.batch('enabled',False)),
@@ -272,6 +275,7 @@ class Studio(QMainWindow):
                        ('Показать ручки выделенных',lambda:self.batch('visible',True)),
                        ('Создать копию',self.duplicate),('Удалить источник',self.remove)]),
             ('Вид',[('Исходный вид',self.reset),('К источнику',self.aim),
+                    ('Показатели кадра',self.toggle_fps),
                     ('Сохранить ракурс…',self.save_camera),('Перейти к ракурсу…',self.restore_camera),
                     ('Полный экран · F11',self.fullscreen),
                     ('Сравнить до / после',self.toggle_compare),
@@ -282,6 +286,10 @@ class Studio(QMainWindow):
         for i,name in enumerate(lighting.TYPES):
             create_menu.addAction(icon(KINDS[i]),name).triggered.connect(lambda _,k=i:self.add(k))
         self.render_menu=self.menuBar().addMenu('Свет')
+        self.render_menu.addAction('Создать окно по стеклу').triggered.connect(self.detect_window)
+        self.render_menu.addAction('Привязать свет к выбранному объекту').triggered.connect(self.attach)
+        self.render_menu.addAction('Снять привязку').triggered.connect(self.detach)
+        self.render_menu.addAction('Диагностика сцены…').triggered.connect(self.diagnostics)
         QShortcut('F11',self,activated=self.fullscreen)
         looks=self.render_menu.addMenu('Пресеты окружения')
         for name,values in LOOKS.items():
@@ -442,6 +450,11 @@ class Studio(QMainWindow):
         self.cutlabel=label(tools,'—','heading')
         self.cutlabel.setFixedWidth(32)
         overlay.addStretch()
+        self.fps=QLabel()
+        self.fps.setObjectName('hud')
+        self.fps.hide()
+        overlay.addWidget(self.fps,0,Qt.AlignLeft)
+        self.view.metrics.connect(self.fps.setText)
         self.info=QLabel('Откройте область мира')
         self.info.setObjectName('stats')
         self.info.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -777,11 +790,85 @@ class Studio(QMainWindow):
         self.status.setText(text.splitlines()[0][:120])
         self.status.setToolTip(text)
 
-    def start(self):
+    def toggle_fps(self):
+        self.view.measure=self.fps.isHidden()
+        self.fps.setVisible(self.view.measure)
+        self.view.update()
+
+    def timeline(self):
+        if not self.p or not self.history:return self.notify('История пуста')
+        states=self.history+[self.snapshot()]
+        items=[]
+        for i,((a,_),(b,_)) in enumerate(zip(states,states[1:])):
+            if len(a['lights'])!=len(b['lights']):
+                desc='Источники: '+str(len(a['lights']))+' → '+str(len(b['lights']))
+            elif a['lights']!=b['lights']:
+                names=[y['name'] for x,y in zip(a['lights'],b['lights']) if x!=y]
+                desc='Свет: '+', '.join(names)[:60]
+            elif a['cameras']!=b['cameras']:desc='Ракурсы'
+            elif a['bake'] is not b['bake']:desc='Запекание'
+            else:desc='Окружение'
+            items.append(f'{i+1}. {desc}')
+        choice,ok=QInputDialog.getItem(self,'История','Отменить начиная с действия',items,len(items)-1,False)
+        if ok:
+            for _ in range(len(items)-items.index(choice)):self.undo()
+
+    def library(self):
+        if self.job or not self.jar:return
+        dialog=QDialog(self)
+        dialog.setWindowTitle('LumenCraft Studio · Миры и проекты')
+        dialog.resize(700,440)
+        layout=QVBoxLayout(dialog)
+        label(layout,'Проекты, аварийные копии и миры Java','heading')
+        listing=QListWidget()
+        layout.addWidget(listing)
+        options=[]
+        def entry(title,kind,path):
+            listing.addItem(title)
+            listing.item(listing.count()-1).setToolTip(str(path))
+            options.append((kind,path))
+        for f in sorted(STORAGE.glob('recovery-*.lumen'),key=lambda p:p.stat().st_mtime,reverse=True):
+            if f!=self.recovery:entry('Восстановить · '+str(datetime.fromtimestamp(f.stat().st_mtime))[:16],'backup',f)
+        for recent in self.recent:
+            if Path(recent).is_file():entry('Проект · '+recent,'project',Path(recent))
+        worlds=list((world.BASE/'profiles').glob('*/saves/*/level.dat'))
+        worlds+=list((world.BASE.parent/'.minecraft/saves').glob('*/level.dat'))
+        for f in sorted(worlds,key=lambda p:p.stat().st_mtime,reverse=True):
+            stamp=datetime.fromtimestamp(f.stat().st_mtime).strftime('%d.%m.%Y %H:%M')
+            entry(f'{f.parent.name}    ·    {f.parents[2].name}    ·    {stamp}','world',f.parent)
+            if (f.parent/'icon.png').is_file():
+                from PySide6.QtGui import QIcon
+                listing.item(listing.count()-1).setIcon(QIcon(str(f.parent/'icon.png')))
+        listing.setCurrentRow(0)
+        listing.itemDoubleClicked.connect(dialog.accept)
+        actions=QHBoxLayout()
+        layout.addLayout(actions)
+        button(actions,'Проект с диска…',lambda:dialog.done(2))
+        button(actions,'Папка мира…',lambda:dialog.done(3))
+        actions.addStretch()
+        button(actions,'Открыть',dialog.accept,'gold').setEnabled(bool(options))
+        result=dialog.exec()
+        if not result:return
+        if result==2:return self.open()
+        if result==3:
+            name=QFileDialog.getExistingDirectory(self,'Папка мира')
+            if not name:return
+            kind,path='world',Path(name)
+        else:kind,path=options[listing.currentRow()]
+        if kind!='world':
+            if self.confirm():self.read_project(str(path),kind=='backup')
+            return
+        try:pt=world.player(path)
+        except Exception as exc:return self.error(exc)
+        bounds=world.BOUNDS if path==world.SAMPLE else [*(pt-[8,4,8]),*(pt+[8,10,8])]
+        self.choose_region(path,bounds,'overworld')
+
+    def start(self,show_library=False):
         if not self.jar:
             name = QFileDialog.getOpenFileName(self,'Клиент Java 26.4','','JAR (*.jar)')[0]
             if not name:return
             self.jar = Path(name)
+        if show_library:return self.library()
         if world.SAMPLE.is_dir():
             self.load(lighting.project(world.SAMPLE,world.BOUNDS,True))
         else:self.region()
@@ -923,7 +1010,10 @@ class Studio(QMainWindow):
             try:pt = world.player(folder)
             except Exception as exc:return self.error(exc)
             bounds = [*(pt-[8,4,8]),*(pt+[8,10,8])]
-        dialog = Region(folder,bounds,self,self.p['dimension'] if self.p else 'overworld')
+        self.choose_region(folder,bounds,self.p['dimension'] if self.p else 'overworld')
+
+    def choose_region(self,folder,bounds,dimension):
+        dialog = Region(folder,bounds,self,dimension)
         if dialog.exec() and self.confirm():
             b = dialog.bounds()
             sample=dialog.dimension=='overworld' and dialog.folder==world.SAMPLE and b==world.BOUNDS
@@ -952,6 +1042,8 @@ class Studio(QMainWindow):
         job.deleteLater()
         if isinstance(job.result,Exception):return self.error(job.result)
         self.p,self.path = job.p,job.path
+        missing=job.result[2].follow(self.p['lights'])
+        for name in missing:job.result[4]['Утеряна привязка: '+name]+=1
         self.remember()
         self.history.clear()
         self.future.clear()
@@ -1231,6 +1323,43 @@ class Studio(QMainWindow):
             self.detail.setText(self.view.data[2][index][0]+'\n'+ '   '.join(f'{v:.2f}' for v in np.add(pos,self.p['bounds'][:3])))
         self.view.update()
 
+    def diagnostics(self):
+        if not self.p:return
+        mesh,images,objects,stats,issues=self.view.data
+        details=[f'{len(mesh):,} граней · {len(images)} текстур · {len(objects)} объектов',
+                 f'Геометрия и пиксели в памяти: {(mesh.nbytes+images.nbytes)/2**20:.1f} МБ',
+                 f'Активных источников и зон: {sum(bool(l["enabled"]) for l in self.p["lights"])}']
+        if self.view.selected>=0:
+            i=self.view.selected
+            details.extend([objects[i][0],objects.ids[i] or 'Без UUID',objects.materials[i]])
+        details.extend(f'{key}: {count}' for key,count in issues.items())
+        QMessageBox.information(self,'Диагностика сцены','\n'.join(details))
+
+    def attach(self):
+        if not self.current() or self.view.selected<0:return self.notify('Выберите источник, затем объект в 3D')
+        objects=self.view.data[2]
+        i=self.view.selected
+        if not objects.ids[i]:return self.notify('У объекта нет постоянного идентификатора')
+        self.record()
+        self.current().update(anchor=objects.ids[i],anchor_center=objects[i][1].copy())
+        self.changed()
+        self.notify('Привязка к '+objects[i][0]+' · обновление при чтении мира')
+
+    def detach(self):
+        if self.current() and self.current().get('anchor'):
+            self.record()
+            for key in ('anchor','anchor_center'):self.current().pop(key)
+            self.changed()
+            self.notify('Привязка снята')
+
+    def detect_window(self):
+        if not self.p or self.view.selected<0:return self.notify('Сначала выберите стекло в 3D')
+        try:center,axis,w,h=self.view.data[2].window(self.view.selected)
+        except ValueError as exc:return self.notify(str(exc))
+        target=center.copy()
+        target[axis]+=1 if self.view.basis()[0][axis]>=center[axis] else -1
+        self.add(2,lighting.light(2,center,target,width=w,height=h))
+
     def focus_object(self,item):
         i = self.objects.row(item)
         pos = self.view.data[2][i][1]
@@ -1390,5 +1519,5 @@ if __name__=='__main__':
     application = app()
     studio = Studio()
     studio.showMaximized()
-    QTimer.singleShot(0,studio.start)
+    QTimer.singleShot(0,lambda:studio.start(True))
     sys.exit(application.exec())

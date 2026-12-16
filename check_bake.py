@@ -21,6 +21,8 @@ def run():
     bright=sample(ctx,p,camera)
     args=p,data,bake.executable(),'Черновик',False,print,lambda:False
     p['bake'],_=bake.run(*args)
+    x,y,z=p['bake']['grid']
+    assert any(p['bake']['words'][:x*y*z]),'Cycles produced no indirect light'
     assert bake.run(*args)[1]
     with TemporaryDirectory() as folder:
         dest=Path(folder)/'floor.zip'

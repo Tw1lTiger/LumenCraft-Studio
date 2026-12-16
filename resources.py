@@ -24,6 +24,7 @@ class Assets:
     def __init__(self,jar,paths):
         self.jar,self.paths=jar,paths
         self.overrides={}
+        self.conflicts={}
         self.stack=ExitStack()
 
     def __enter__(self):
@@ -33,6 +34,8 @@ class Assets:
                 pack=stack.enter_context(ZipFile(path))
                 names=entries(pack)
                 if not names:raise ValueError('Нет текстур или моделей: '+Path(path).name)
+                replaced=len(self.overrides.keys() & set(names))
+                if replaced:self.conflicts[Path(path).name]=replaced
                 self.overrides.update(dict.fromkeys(names,pack))
             if sum(z.getinfo(k).file_size for k,z in self.overrides.items())>2**30:
                 raise ValueError('Текстуры и модели занимают более 1 ГБ без сжатия')

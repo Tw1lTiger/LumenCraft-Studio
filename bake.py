@@ -35,7 +35,7 @@ def sources(row):
 
 
 def signature(row):
-    exclude={'name','visible','linked','volume','group','locked','pulse','speed','softness'}
+    exclude={'name','visible','linked','volume','group','locked','pulse','speed','softness','anchor','anchor_center'}
     return digest([row['bounds'],[{k:v for k,v in l.items() if k not in exclude}
                    for l in sources(row)]])
 
@@ -91,6 +91,16 @@ def prepare(folder,row,data,quality,gpu):
 
 
 def run(row,data,exe,quality,gpu,progress,cancelled):
+    if gpu:
+        try:
+            return attempt(row,data,exe,quality,True,progress,cancelled)
+        except RuntimeError:
+            if cancelled():raise InterruptedError('Расчёт отменён')
+            progress('Ошибка GPU · повторный расчёт на CPU')
+    return attempt(row,data,exe,quality,False,progress,cancelled)
+
+
+def attempt(row,data,exe,quality,gpu,progress,cancelled):
     cache=Path(os.getenv('LOCALAPPDATA',tempfile.gettempdir()))/'LumenCraft'/'bakes'
     cache.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
@@ -121,8 +131,11 @@ def run(row,data,exe,quality,gpu,progress,cancelled):
                         text=status.read_text('utf8',errors='replace')
                         if text and text!=last:progress(text)
                         last=text
-        if proc.returncode or not (folder/'result.json').exists():
-            raise RuntimeError('Ошибка Blender:\n'+log.read_text('utf8',errors='replace')[-1100:])
+        output=log.read_text('utf8',errors='replace')
+        # Cycles can return FINISHED and a black image after a device error.
+        failed=any('cycles' in line.lower() and 'ERROR' in line for line in output.splitlines())
+        if failed or proc.returncode or not (folder/'result.json').exists():
+            raise RuntimeError('Ошибка Blender:\n'+output[-1100:])
         result=json.loads((folder/'result.json').read_text('utf8'))
         result.update(signature=signature(row),quality=quality)
         validate(dict(row,bake=result))

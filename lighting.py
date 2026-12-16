@@ -78,6 +78,9 @@ def validate_location(p):
             raise ValueError('Неверный источник')
         rgb(l['color'])
         if not isinstance(l.get('group',''),str):raise ValueError('Некорректная группа')
+        if 'anchor' in l and (not isinstance(l['anchor'],str) or len(l['anchor_center'])!=3
+                or not np.isfinite(l['anchor_center']).all()):
+            raise ValueError('Некорректная привязка источника')
         for k,v in EXTRA.items():l.setdefault(k,v)
         if l['kind']==2:
             for k,v in WINDOW.items():l.setdefault(k,v)
