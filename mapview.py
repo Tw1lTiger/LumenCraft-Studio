@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt,QRectF,QTimer
 from collections import OrderedDict
 from math import floor
 from PySide6.QtGui import QImage,QPainter,QColor,QPen
-from PySide6.QtWidgets import (QDialog,QFileDialog,QGridLayout,QHBoxLayout,QLabel,
+from PySide6.QtWidgets import (QComboBox,QDialog,QFileDialog,QGridLayout,QHBoxLayout,QLabel,
                                QMessageBox,QPushButton,QSpinBox,QVBoxLayout,QWidget)
 import world
 
@@ -52,7 +52,7 @@ class Map(QWidget):
         key=self.pending.pop()
         folder,x,z=key
         try:
-            im,_=world.overview(folder,x+16,z+16,16)
+            im,_=world.overview(folder,x+16,z+16,16,self.owner.dimension)
             self.tiles[key]=QImage(im.data,32,32,96,QImage.Format_RGB888).copy()
         except Exception as exc:
             self.timer.stop()
@@ -136,10 +136,11 @@ class Map(QWidget):
 
 
 class Region(QDialog):
-    def __init__(self,folder,bounds,parent):
+    def __init__(self,folder,bounds,parent,dimension='overworld'):
         super().__init__(parent)
         self.folder=folder
-        self.setWindowTitle('Открыть область  /  Верхний мир')
+        self.dimension=dimension
+        self.setWindowTitle('Открыть область')
         layout=QHBoxLayout(self)
         layout.setContentsMargins(18,18,18,18)
         self.map=Map(self)
@@ -149,6 +150,11 @@ class Region(QDialog):
         self.title=QLabel(folder.name)
         self.title.setObjectName('heading')
         right.addWidget(self.title)
+        dimensions=QComboBox()
+        dimensions.addItems(list(world.DIMENSIONS.values()))
+        dimensions.setCurrentIndex(list(world.DIMENSIONS).index(dimension))
+        dimensions.activated.connect(self.switch_dimension)
+        right.addWidget(dimensions)
         choose=QPushButton('Выбрать папку мира…')
         choose.clicked.connect(self.choose)
         right.addWidget(choose)
@@ -189,6 +195,11 @@ class Region(QDialog):
         self.center()
 
     def bounds(self):return [v.value() for v in self.box]
+
+    def switch_dimension(self,index):
+        self.dimension=list(world.DIMENSIONS)[index]
+        self.map.tiles.clear()
+        self.center()
 
     def changed(self):
         b=self.bounds()

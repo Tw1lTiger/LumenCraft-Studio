@@ -37,7 +37,7 @@ def loaded():
     assert s.current()['height']==.75
     assert s.current()['name']=='Проверка'
     assert s.current()['linked']
-    assert s.p['version']==3
+    assert s.p['version']==4
     with patch.object(QFileDialog,'getSaveFileName',return_value=(str(tmp/'scene.zip'),'')):
         s.export()
     with ZipFile(tmp/'scene.zip') as pack:
@@ -68,7 +68,7 @@ def np_close(old,new):
 
 def run():
     assert s.view.vao and not s.view.error
-    assert s.p['version']==3 and s.current()['legacy']
+    assert s.p['version']==4 and s.current()['legacy']
     for path in Path('fonts').glob('*.ttf'):
         f=QRawFont(str(path),16)
         assert all(f.supportsCharacter(c) for c in [1025,1105,*range(1040,1104)])
@@ -165,7 +165,7 @@ def run():
     s.pick_light(0)
     s.path=tmp/'scene.lumen'
     s.save()
-    assert json.loads(s.path.read_text('utf8'))['version']==3
+    assert json.loads(s.path.read_text('utf8'))['version']==4
     with patch.object(QFileDialog,'getOpenFileName',return_value=(str(s.path),'')):
         s.open()
     s.job.finished.connect(lambda:QTimer.singleShot(100,loaded))

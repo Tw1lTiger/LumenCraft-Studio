@@ -212,7 +212,7 @@ class Models:
                          for side,p in CORNERS.items()])
 
 
-def load(folder,bounds,jar,packs=()):
+def load(folder,bounds,jar,packs=(),dimension='overworld'):
     world.player(folder)
     low=np.array(bounds[:3])
     high=np.array(bounds[3:])+1
@@ -234,9 +234,9 @@ def load(folder,bounds,jar,packs=()):
     with Assets(jar,packs) as source:
         models=Models(source)
         banners={}
-        for p,key in world.blocks(folder,bounds,banners):
+        for p,key in world.blocks(folder,bounds,banners,dimension):
             add(key[0],models.block(key,banners.get(p,())),p)
-        for e in world.displays(folder,bounds):
+        for e in world.displays(folder,bounds,dimension):
             stats['scanned']+=1
             if e['id'].endswith('text_display'):
                 models.issues['Text Display: пока без рендера']+=1

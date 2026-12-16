@@ -65,9 +65,12 @@ def indices(states):
     return ((np.asarray(states['data'],dtype=np.uint64)[i//n] >> ((i%n)*bits)) & ((1<<bits)-1)).astype(int)
 
 
-def sections(world,bounds,banners=None):
+DIMENSIONS={'overworld':'Верхний мир','the_nether':'Незер','the_end':'Энд'}
+
+
+def sections(world,bounds,banners=None,dimension='overworld'):
     x,y,z,X,Y,Z=bounds
-    dim=world/'dimensions/minecraft/overworld'
+    dim=world/'dimensions/minecraft'/dimension
     for cx in range(x//16,X//16+1):
         for cz in range(z//16,Z//16+1):
             c=chunk(dim/'region',cx,cz)
@@ -91,9 +94,9 @@ def patterns(entries):
                  for v in entries[:16] if 'pattern' in v and 'color' in v)
 
 
-def blocks(world,bounds,banners=None):
+def blocks(world,bounds,banners=None,dimension='overworld'):
     x,y,z,X,Y,Z=bounds
-    for (a,b,c),pal,ids in sections(world,bounds,banners):
+    for (a,b,c),pal,ids in sections(world,bounds,banners,dimension):
         mask=np.array([name not in AIR for name,_ in pal])[ids]
         for j,k,i in zip(*np.where(mask)):
             p=(a+int(i),b+int(j),c+int(k))
@@ -101,7 +104,7 @@ def blocks(world,bounds,banners=None):
                 yield p,pal[ids[j,k,i]]
 
 
-def overview(world,cx,cz,r=48):
+def overview(world,cx,cz,r=48,dimension='overworld'):
     """Highest solid block for each column. Only read the current map window."""
     box=(cx-r,-64,cz-r,cx+r-1,319,cz+r-1)
     height=np.full((2*r,2*r),-1000)
@@ -109,7 +112,8 @@ def overview(world,cx,cz,r=48):
     colors={'grass':(80,111,77),'leaves':(46,84,59),'water':(48,96,143),
             'terracotta':(185,106,80),'wood':(164,116,77),'planks':(207,165,112),
             'log':(128,97,60),'sand':(218,192,148),'snow':(212,222,231)}
-    for (a,b,c),pal,ids in sections(world,box):
+    for (a,b,c),pal,ids in sections(world,box,dimension=dimension):
+        if dimension=='the_nether' and b>=112:continue
         solid=np.array([n not in AIR for n,_ in pal])[ids]
         top=15-solid[::-1].argmax(axis=0)
         k,i=np.where(solid.any(axis=0))
@@ -124,9 +128,9 @@ def overview(world,cx,cz,r=48):
     return image,height
 
 
-def displays(world,bounds):
+def displays(world,bounds,dimension='overworld'):
     x,_,z,X,_,Z=bounds
-    folder=world/'dimensions/minecraft/overworld/entities'
+    folder=world/'dimensions/minecraft'/dimension/'entities'
     seen=set()
     for a in range(x//16-1,X//16+2):
         for b in range(z//16-1,Z//16+2):

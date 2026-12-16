@@ -94,7 +94,11 @@ ART['rotate']=['....wwww....','..wwwwwwww..','.www....www.','.ww......ww.','ww..
 ART['redo']=[line[::-1] for line in ART['undo']]
 ART['chain']=['.......SSSS.','......SS..SS','.....SS....S','.....S..w..S','......ww..SS','.....ww..SS.','.SS.ww......','SS.ww..S....','S..w..SS....','S....SS.....','SS..SS......','.SSSS.......']
 ART['scale']=['.......wwwww','.........www','........ww.w','.......ww..w','......ww...w','.....ww.....','....ww......','w..ww.......','w.ww........','www.........','wwwww.......','............']
-KINDS=('lamp','spot','window','screen')
+KINDS=('lamp','spot','window','screen','sun','disc','fog','box')
+ART['sun']=['.....AA.....','.A...AA...A.','..A......A..','....AAAA....','...AAAAAA...','AA.AAWWAA.AA','AA.AAWWAA.AA','...AAAAAA...','....AAAA....','..A......A..','.A...AA...A.','.....AA.....']
+ART['disc']=['............']*2+['....AAAA....','..AAWWWWAA..','.AWWWWWWWWA.','AWWWWWWWWWWA','AWWWWWWWWWWA','.AAAAAAAAAA.','..ssssssss..','....ssss....']+['............']*2
+ART['fog']=['............']*2+['....AAAA....','...AAAAAA...','.AAAAAAAAAA.','............','AAAAAAAAAAAA','............','.AAAAAAAAAA.','...AAAAAA...']+['............']*2
+ART['box']=['...AAAAAAAAA','..A.......AA','.A.......A.A','AAAAAAAAAA.A','A........A.A','A.AAAAAA.A.A','A........A.A','A.AAAAAA.A.A','A........A.A','A........AA.','AAAAAAAAAA..','............']
 
 ART['on']=['....gggg....','..gggggggg..','.gg......gg.','.g.......gg.','gg...gg...gg','gg..gggg..gg','gg..gggg..gg','gg...gg...gg','.gg......gg.','.gg......gg.','..gggggggg..','....gggg....']
 ART['off']=[r.replace('g','s') for r in ART['on']]

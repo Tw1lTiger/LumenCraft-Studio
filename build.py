@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 PALETTE = dict(w='#f1f1ef', W='#fff4ae', A='#ffca68', B='#a16129',
                s='#797e89', S='#bdc6cd', g='#69a73d', G='#9ad361',
                b='#a67551', y='#79d7ff', Y='#4899dd', r='#ff6967')
-DATA = ['light.glsl', 'faces.json', 'special.json']
+DATA = ['light.glsl', 'faces.json', 'special.json', 'cycles_worker.py']
 
 
 def make_icon(path=ROOT / 'LumenCraft.ico'):

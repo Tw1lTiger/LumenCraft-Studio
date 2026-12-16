@@ -55,7 +55,7 @@ def read(path):
         meta=json.loads(limited(pack,'pack.mcmeta',16<<20))
         if 'lumencraft' in meta:
             data=meta['lumencraft']
-            if data['version']!=3:raise ValueError('Неизвестная версия пакета')
+            if data['version'] not in (3,4):raise ValueError('Неизвестная версия пакета')
             rows=data['locations']
         else:
             shader='assets/minecraft/shaders/core/terrain.fsh'

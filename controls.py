@@ -143,7 +143,8 @@ class LightRow(QWidget):
         self.pic.setPixmap(icon(KINDS[l['kind']],l['color']).pixmap(16,16))
         self.toggles['visible'].setIcon(icon('eye' if l.get('visible',True) else 'closed'))
         self.toggles['enabled'].setIcon(icon('on' if l['enabled'] else 'off'))
-        self.full=l['name']
+        self.full=(l['group']+' / ' if l.get('group') else '')+l['name']
+        self.title.setText(self.title.fontMetrics().elidedText(self.full,Qt.ElideRight,max(40,self.title.width())))
 
     def resizeEvent(self,e):
         super().resizeEvent(e)
@@ -153,7 +154,7 @@ class LightRow(QWidget):
     def mouseDoubleClickEvent(self,e):
         self.studio.list.setCurrentRow(self.index)
         self.title.hide()
-        self.editor.setText(self.full)
+        self.editor.setText(self.studio.p['lights'][self.index]['name'])
         self.editor.show()
         self.editor.setFocus()
         self.editor.selectAll()

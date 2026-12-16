@@ -1,8 +1,8 @@
 // Shared viewport and vanilla shader. Position relative to the selection minimum.
-float lcCone(vec3 v,vec3 axis,float slope){
+float lcCone(vec3 v,vec3 axis,float slope,float blend){
     float t=dot(axis,v);
     float r=length(v-axis*t)/(.065+max(t,0.)*slope);
-    return smoothstep(-.02,.06,t)*(1.-smoothstep(.45,1.,r));
+    return smoothstep(-.02,.06,t)*(1.-smoothstep(1.-max(.001,blend),1.,r));
 }
 vec3 lcRight(vec3 axis,float roll){
     vec3 u=normalize(cross(axis,abs(axis.y)>.98?vec3(0,0,1):vec3(0,1,0)));
@@ -27,15 +27,80 @@ float lcWindow(vec3 v,vec3 axis,vec3 u,vec2 extent,float legacyAspect,vec4 frame
     }
     return smoothstep(-.18,.08,t)*(1.-smoothstep(.78,1.12,edge))*(.44+.56*bars);
 }
-vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFog,int first,int last){
+vec3 lcBounce(int base,vec3 uv,ivec3 grid){
+    vec3 q=clamp(uv*vec3(grid)-.5,vec3(0.),vec3(grid)-1.);
+    vec3 total=vec3(0.);
+    for(int i=0;i<8;i++){
+        ivec3 bit=ivec3(i&1,(i>>1)&1,i>>2);
+        ivec3 cell=min(ivec3(q)+bit,grid-1);
+        vec3 weight=mix(1.-fract(q),fract(q),vec3(bit));
+        uint word=lcWord(base+(cell.x*grid.y+cell.y)*grid.z+cell.z);
+        vec3 c=vec3(word&255u,(word>>8)&255u,(word>>16)&255u)/128.;
+        total+=c*c*weight.x*weight.y*weight.z;
+    }
+    return total;
+}
+float lcShadow(vec3 v,vec3 axis,vec3 right,vec3 up,vec2 extent,float kind,int start,int res,float softness){
+    if(res==0)return 1.;
+    vec2 uv;
+    float d;
+    if(kind==2.||kind==4.){
+        uv=vec2(dot(v,right),dot(v,up))/extent;
+        d=dot(v,axis);
+        if(max(abs(uv.x),abs(uv.y))>1. || d<=0.)return 1.;
+    }else{
+        d=length(v);
+        vec3 a=abs(v);
+        vec3 local=v;
+        int face=0;
+        if(a.y>a.x && a.y>=a.z){local=v.yzx;face=2;}
+        else if(a.z>a.x && a.z>a.y){local=v.zxy;face=4;}
+        uv=local.yz/max(.0001,abs(local.x));
+        start+=(face+(local.x<0.?1:0))*res*res/2;
+    }
+    vec2 xy=(uv*.5+.5)*float(res)-.5;
+    float sum=0.;
+    for(int i=0;i<4;i++){
+        ivec2 bit=ivec2(i&1,i>>1);
+        ivec2 cell=clamp(ivec2(floor(xy))+bit,ivec2(0),ivec2(res-1));
+        int index=cell.y*res+cell.x;
+        uint pair=lcWord(start+index/2);
+        float hit=float((pair>>((index&1)*16))&65535u)/128.;
+        vec2 w=mix(1.-fract(xy),fract(xy),vec2(bit));
+        float bias=.025+min(.12,d*.6/float(res));
+        sum+=w.x*w.y*(1.-smoothstep(hit+bias,hit+bias+.008+softness*.14,d));
+    }
+    return mix(step(.5,sum),sum,softness);
+}
+float lcFogDistance(vec3 eye,vec3 dir,float endRay,vec3 ext,bool box){
+    vec2 interval;
+    if(box){
+        vec3 inv=1./mix(dir,vec3(.000001),lessThan(abs(dir),vec3(.000001)));
+        vec3 a=(-ext-eye)*inv,b=(ext-eye)*inv;
+        vec3 lo=min(a,b),hi=max(a,b);
+        interval=vec2(max(max(lo.x,lo.y),lo.z),min(min(hi.x,hi.y),hi.z));
+    }else{
+        float t=-dot(eye,dir);
+        float h=sqrt(max(0.,t*t-dot(eye,eye)+ext.z*ext.z));
+        interval=vec2(t-h,t+h);
+    }
+    return max(0.,min(endRay,interval.y)-max(0.,interval.x));
+}
+vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFog,int first,int last,
+             int base,vec4 grid,vec4 grade,vec4 air,vec4 fx){
     vec3 ray=p-eye;
     float distanceToEye=max(length(ray),.0001);
     vec3 dir=ray/distanceToEye;
     vec3 result=albedo*lcEnv.x*vec3(1.,.9,.85);
+    if(grid.w>0.)result+=albedo*air.w*lcBounce(base,p/lcSize,ivec3(grid.xyz));
     float jitter=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
     vec3 mist=vec3(0.);
+    vec4 localFog=vec4(0.);
     for(int i=first;i<last;i++){
         vec4 a=lcRead(i,0),b=lcRead(i,1),c=lcRead(i,2),shape=lcRead(i,3),frame=lcRead(i,4);
+        vec4 tuning=lcRead(i,5),anim=lcRead(i,6);
+        if(c.a<=0.)continue;
+        if(anim.x>0.)c.a*=1.-anim.x*(.5+.5*cos(6.2831853*lcTime*anim.y));
         vec3 v=p-a.xyz;
         float d=max(length(v),.001);
         vec3 axis=normalize(b.xyz-a.xyz);
@@ -50,6 +115,17 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
         bool legacy=frame.x>.5;
         vec3 right=lcRight(axis,shape.z);
         vec3 up=cross(right,axis);
+        if(a.w>=6.){
+            mat3 transform=transpose(mat3(right,up,axis));
+            float segment=lcFogDistance(transform*(eye-a.xyz),transform*dir,distanceToEye,vec3(extent,radius),a.w==7.);
+            localFog+=vec4(c.rgb,1.)*(segment*c.a*.1);
+            continue;
+        }
+        int offset=base+int(tuning.x);
+        float diag=length(lcSize);
+        vec3 shadowVec=a.w==4.?p-.5*lcSize+axis*diag:v;
+        vec2 shadowSize=a.w==4.?vec2(diag):extent*1.13;
+        float visibility=lcShadow(shadowVec,axis,right,up,shadowSize,a.w,offset,int(grid.w),tuning.y);
         float plane=dot(v,axis);
         vec2 xy=vec2(dot(v,right),dot(v,up));
         float edge=lcEdge(xy,extent,legacy?1.32:0.);
@@ -59,35 +135,47 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
             falloff=1.-smoothstep(0.,radius,d);
         }
         if(a.w==1.) {
-            focus=lcCone(v,axis,width)+.12*exp(-d*2.);
+            focus=lcCone(v,axis,width,tuning.z)+.12*exp(-d*2.);
             glow=1.-smoothstep(.045,.103,d);
         }else if(a.w==2.){
             focus=lcWindow(v,axis,right,extent,legacy?1.12:0.,frame)+.28*exp(-.42*d);
             diffuse=.34+.66*abs(dot(n,axis));
             glow=1.-smoothstep(.02,.17,abs(dot(v,axis)));
             glow*=1.-smoothstep(.74,1.07,legacy?d/width:edge);
-        }else if(a.w==3.){
+        }else if(a.w==4.){
+            falloff=1.;
+            diffuse=.1+.9*abs(dot(n,axis));
+        }else if(a.w==3.||a.w==5.){
+            if(a.w==5.){
+                edge=length(xy/extent);
+                d=length(vec3(xy*(1.-1./max(edge,1.)),plane));
+                falloff=1.-smoothstep(0.,radius,d);
+            }
             glow=(1.-smoothstep(.96,1.02,edge))*(1.-smoothstep(.018,.04,abs(plane)));
-            focus=smoothstep(-.09,.05,plane)*exp(-d*1.9);
+            focus=(anim.w<0.?1.:smoothstep(-.09,.05,plane))*exp(-d*(a.w==3.?1.9:.35));
         }else glow=1.-smoothstep(.03,.1,d);
-        result+=power*(albedo+.075)*focus*falloff*diffuse;
-        result+=power*glow*(a.w==3. ? albedo*.65+.08 : vec3(.75));
+        result+=power*(albedo+.075)*focus*pow(falloff,abs(anim.w))*diffuse*visibility*anim.z;
+        result+=power*glow*tuning.w*(a.w==3. ? albedo*.65+.08 : vec3(.75));
+        if(a.w==4.)continue;
         float closest=clamp(dot(a.xyz-eye,dir),0.,distanceToEye);
         float off=length(eye+dir*closest-a.xyz);
-        if(a.w==3. && !legacy){
+        if(visibility>0. && a.w==3. && !legacy){
             vec3 nearRay=eye+dir*closest-a.xyz;
             vec2 uv=vec2(dot(nearRay,right),dot(nearRay,up))/extent;
             mist+=power*.16*exp(-max(max(abs(uv.x),abs(uv.y)),abs(dot(nearRay,axis))/min(extent.x,extent.y)));
-        }else if(a.w!=2.)mist+=power*.16*exp(-off/(a.w==3.?width:.14));
+        }else if(a.w!=2.)mist+=visibility*power*.16*exp(-off/(a.w==3.?width:.14));
         float bound=radius+((a.w==2. && !legacy)?length(extent):0.);
-        if((a.w==1.||a.w==2.) && shape.y>0. && off<bound){
+        if((a.w==1.||a.w==2.) && shape.y>0. && off<bound && fx.x>0.){
             float halfSpan=sqrt(max(0.,bound*bound-off*off));
             float start=max(0.,closest-halfSpan);
-            float dt=(min(distanceToEye,closest+halfSpan)-start)/16.;
+            float dt=(min(distanceToEye,closest+halfSpan)-start)/fx.x;
             float sum=0.;
-            for(int j=0;j<16;j++){
+            for(int j=0;j<int(fx.x);j++){
                 vec3 samplePos=eye+dir*(start+(float(j)+jitter)*dt)-a.xyz;
-                float m=a.w==1.?lcCone(samplePos,axis,width):lcWindow(samplePos,axis,right,extent,legacy?1.12:0.,frame);
+                float m=a.w==1.?lcCone(samplePos,axis,width,tuning.z):lcWindow(samplePos,axis,right,extent,legacy?1.12:0.,frame);
+                if(m<=0.)continue;
+                m*=lcShadow(samplePos,axis,right,up,shadowSize,a.w,offset,int(grid.w),tuning.y);
+                if(fx.y>0.)m*=1.+fx.y*sin(dot(samplePos,vec3(12.,18.,21.))+lcTime)*jitter;
                 float depth=a.w==2. && !legacy?abs(dot(samplePos,axis)):length(samplePos);
                 sum+=m*(1.-smoothstep(0.,radius,depth));
             }
@@ -96,6 +184,13 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
     }
     vec3 col=result+mist;
     col=min(col,vec3(.8))+.2*(1.-exp(-5.*max(vec3(0.),col-.8)));
-    float haze=1.-exp(-max(0.,min(distanceToEye,length(lcSize))-.4)*lcEnv.y);
-    return mix(col,max(col,lcFog),haze);
+    float path=lcFogDistance(eye-lcSize*.5,dir,distanceToEye,lcSize*.5,true);
+    float haze=1.-exp(-max(0.,min(path,air.y)-air.x)*lcEnv.y*(1.-smoothstep(air.z,air.z+1.,p.y)));
+    col=mix(col,max(col,lcFog),haze);
+    if(localFog.w>0.)col=mix(col,localFog.rgb/localFog.w,1.-exp(-localFog.w));
+    col*=exp2(grade.x)*vec3(1.+grade.w*.35,1.,1.-grade.w*.35);
+    col=mix(vec3(dot(col,vec3(.2126,.7152,.0722))),col,grade.z);
+    col=(col-.5)*grade.y+.5;
+    vec2 uv=gl_FragCoord.xy/max(lcScreen,vec2(1.))-.5;
+    return max(vec3(0.),col*(1.-fx.w*smoothstep(.04,.5,dot(uv,uv)))+fx.z*(jitter-.5));
 }

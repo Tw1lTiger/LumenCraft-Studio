@@ -1,30 +1,77 @@
 import json
+import os
+import shutil
 import sys
 from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QThread, QSize, QTimer, QSettings
+from PySide6.QtCore import Qt, QThread, QSize, QTimer, QSettings,Signal
 from PySide6.QtGui import QFontDatabase, QSurfaceFormat, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QListWidget, QLineEdit,
     QDoubleSpinBox, QFileDialog, QCheckBox, QMessageBox,
-    QScrollArea, QSplitter, QTabWidget, QSizePolicy,QDialog,QInputDialog)
+    QScrollArea, QSplitter, QTabWidget, QSizePolicy,QDialog,QInputDialog,QComboBox,QProgressDialog)
 from skin import STYLE, icon, AXES, KINDS
 from controls import Number, Track, Scrub, Group, LightRow, Picker, swatch
-import lighting, scene, world, locations
+import lighting, scene, world, locations,bake
 from mapview import Region
 from viewport import View
 
 ROOT = Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent
+STORAGE=Path(os.getenv('LOCALAPPDATA',Path.home()))/'LumenCraft'
+LOOKS={
+    'Воспоминание':(.72,.036,'#ffd6aa',.24,.92,.84,.32,.06,.18),
+    'Летнее утро':(.96,.012,'#fff5dd',.32,1.03,1.12,.1,0.,0.),
+    'Закат':(.56,.042,'#ffac66',.12,1.09,1.16,.54,0.,.16),
+    'Уютная ночь':(.28,.014,'#725d83',-.18,1.04,.9,.37,.02,.32),
+    'Дождливый вечер':(.48,.055,'#879ebd',-.16,.94,.68,-.32,.05,.24),
+    'Лунный свет':(.32,.033,'#97afff',-.2,1.08,.58,-.6,.01,.28),
+    'Заброшенный дом':(.34,.073,'#928a72',-.26,1.14,.47,.05,.09,.52),
+    'Киноплёнка':(.65,.02,'#e9cab8',.08,1.13,.84,.12,.14,.37)}
+LOOK_KEYS=('ambient','haze','fog','exposure','contrast','saturation','warmth','grain','vignette')
+
+
+def store(path,p):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    tmp=path.with_suffix(path.suffix+'.tmp')
+    tmp.write_text(json.dumps(p,ensure_ascii=False,indent=2,allow_nan=False),'utf8')
+    tmp.replace(path)
 
 
 class Loader(QThread):
     def run(self):
         try:
-            self.result = scene.load(Path(self.p['world']), self.p['bounds'], self.jar,self.p['packs'])
+            self.result = scene.load(Path(self.p['world']), self.p['bounds'], self.jar,self.p['packs'],self.p['dimension'])
         except Exception as exc:
             self.result = exc
+
+
+class ExportJob(QThread):
+    progress=Signal(int)
+    def report(self,value):
+        if self.isInterruptionRequested():raise InterruptedError()
+        if value!=self.last:self.progress.emit(value)
+        self.last=value
+
+    def run(self):
+        self.result=None
+        self.last=-1
+        try:
+            if self.path.exists():
+                backup=self.path.with_suffix('.zip.bak')
+                if backup.is_symlink():raise ValueError('Резервная копия — символическая ссылка')
+                shutil.copy2(self.path,backup)
+            lighting.export(self.project,self.jar,self.path,self.report)
+        except Exception as exc:self.result=exc
+
+
+class RenderJob(QThread):
+    stage=Signal(str)
+    def run(self):
+        try:
+            self.result=bake.run(self.row,self.data,self.exe,self.quality,self.gpu,self.stage.emit,self.isInterruptionRequested)
+        except Exception as exc:self.result=exc
 
 
 def button(layout, text, callback, style=''):
@@ -135,7 +182,7 @@ class Assembly(QDialog):
         self.areas.clear()
         for area in self.rows:
             b=area['bounds']
-            self.areas.addItem(f"{area['title']}    •    {b[:3]} → {b[3:]}    •    Свет: {len(area['lights'])}")
+            self.areas.addItem(f"{world.DIMENSIONS[area['dimension']]} • {area['title']}    •    {b[:3]} → {b[3:]}    •    Свет: {len(area['lights'])}")
         self.areas.setCurrentRow(index)
         self.files.clear()
         self.files.addItems([('' if Path(f).is_file() else 'Нет файла: ')+f for f in self.packs])
@@ -150,7 +197,7 @@ class Assembly(QDialog):
 
     def insert(self,area):
         for i,existing in enumerate(self.rows):
-            if area['bounds']==existing['bounds']:
+            if area['bounds']==existing['bounds'] and area['dimension']==existing['dimension']:
                 if QMessageBox.question(self,'Совпадают границы','Заменить освещение «'+existing['title']+'»?')!=QMessageBox.Yes:
                     return
                 self.rows[i]=area
@@ -161,11 +208,12 @@ class Assembly(QDialog):
 
     def new_area(self):
         folder=Path(self.p['world'])
-        dialog=Region(folder,self.rows[self.areas.currentRow()]['bounds'],self)
+        row=self.rows[self.areas.currentRow()]
+        dialog=Region(folder,row['bounds'],self,row['dimension'])
         if dialog.exec():
             if Path(dialog.folder)!=folder:
                 return QMessageBox.warning(self,'Локация','Выберите тот же мир.')
-            self.insert(lighting.location(lighting.project(folder,dialog.bounds())))
+            self.insert(dict(lighting.location(lighting.project(folder,dialog.bounds())),dimension=dialog.dimension))
 
     def import_zip(self):
         for path in QFileDialog.getOpenFileNames(self,'Освещение LumenCraft','','ZIP (*.zip)')[0]:
@@ -193,7 +241,8 @@ class Studio(QMainWindow):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.5 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   0.6 · Java 26.4')
+        self.render=None
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
         self.p = self.path = self.job = None
@@ -201,16 +250,50 @@ class Studio(QMainWindow):
         self.syncing = self.dirty = False
         self.place = None
         self.history,self.future=[],[]
+        self.recovery=STORAGE/f'recovery-{os.getpid()}.lumen'
+        self.autosave=QTimer(self)
+        self.autosave.setInterval(60000)
+        self.autosave.timeout.connect(self.save_copy)
+        self.autosave.start()
+        self.recent=self.settings.value('recent',[],type=list)
         for title,actions in [
             ('Файл',[('Область мира…',self.region),('Открыть проект…',self.open),
+                     ('Недавние проекты…',self.open_recent),('Восстановить автосохранение…',self.recover),
+                     ('Перечитать мир',self.reload_world),
                      ('Локации и ресурс-паки…',self.assembly),
+                     ('Установить ZIP в профиль…',self.install_pack),
+                     ('Копия мира с resources.zip…',self.copy_world),
                      ('Сохранить',self.save),('Сохранить как…',lambda:self.save(True)),('Собрать ZIP…',self.export)]),
             ('Правка',[('Отменить изменение света',self.undo),('Повторить',self.redo),
+                       ('Назначить группу…',self.group_lights),('Выделить группу…',self.select_group),
+                       ('Включить выделенные',lambda:self.batch('enabled',True)),
+                       ('Выключить выделенные',lambda:self.batch('enabled',False)),
+                       ('Скрыть ручки выделенных',lambda:self.batch('visible',False)),
+                       ('Показать ручки выделенных',lambda:self.batch('visible',True)),
                        ('Создать копию',self.duplicate),('Удалить источник',self.remove)]),
             ('Вид',[('Исходный вид',self.reset),('К источнику',self.aim),
+                    ('Сохранить ракурс…',self.save_camera),('Перейти к ракурсу…',self.restore_camera),
+                    ('Полный экран · F11',self.fullscreen),
+                    ('Сравнить до / после',self.toggle_compare),
                     ('Показать / скрыть ручки',lambda:self.visibility.click())])]:
             menu=self.menuBar().addMenu(title)
             for text,cb in actions:menu.addAction(text).triggered.connect(cb)
+        create_menu=self.menuBar().addMenu('Добавить')
+        for i,name in enumerate(lighting.TYPES):
+            create_menu.addAction(icon(KINDS[i]),name).triggered.connect(lambda _,k=i:self.add(k))
+        self.render_menu=self.menuBar().addMenu('Свет')
+        QShortcut('F11',self,activated=self.fullscreen)
+        looks=self.render_menu.addMenu('Пресеты окружения')
+        for name,values in LOOKS.items():
+            looks.addAction(name).triggered.connect(lambda _,v=values:self.apply_look(dict(zip(LOOK_KEYS,v))))
+        looks.addSeparator()
+        looks.addAction('Сохранить свой…').triggered.connect(self.save_look)
+        looks.addAction('Мои пресеты…').triggered.connect(self.load_look)
+        self.render_menu.addAction('Запечь тени и отражения…').triggered.connect(self.start_bake)
+        self.stop_bake=self.render_menu.addAction('Отменить расчёт')
+        self.stop_bake.setEnabled(False)
+        self.stop_bake.triggered.connect(lambda:self.render and self.render.requestInterruption())
+        self.render_menu.addAction('Убрать запекание').triggered.connect(self.forget_bake)
         container = QWidget()
         container.setObjectName('base')
         self.setCentralWidget(container)
@@ -225,6 +308,7 @@ class Studio(QMainWindow):
         tool(bar,'open','Открыть проект  ·  Ctrl+O',self.open)
         tool(bar,'save','Сохранить  ·  Ctrl+S',self.save)
         self.projectbtn=button(bar,'Локации и паки',self.assembly)
+        self.projectbtn.setMinimumWidth(92)
         self.projectbtn.setFixedHeight(40)
         self.projectbtn.setToolTip('Объединить освещение локаций, добавить текстуры и модели')
         divider(bar)
@@ -233,12 +317,17 @@ class Studio(QMainWindow):
         bar.addStretch()
         divider(bar)
         self.creators=[]
-        for i,k in enumerate(KINDS):
+        for i,k in enumerate(KINDS[:4]):
             text=lighting.TYPES[i]
             fn=lambda checked=False,j=i:self.add(j)
             self.creators.append(tool(bar,k,f'Добавить: {text} · Alt+{i+1}',fn,' '+text))
             self.creators[-1].setMinimumWidth(44)
             QShortcut(f'Alt+{i+1}',self,activated=fn)
+        more=QPushButton('+')
+        bar.addWidget(more)
+        more.setMenu(create_menu)
+        more.setFixedHeight(40)
+        more.setToolTip('Все источники, солнце и локальный туман')
         divider(bar)
         bar.addStretch()
         export=button(bar, ' Собрать ZIP', self.export, 'gold')
@@ -271,6 +360,7 @@ class Studio(QMainWindow):
         left.setSpacing(4)
         self.tabs.addTab(lights,'Источники')
         self.list = QListWidget()
+        self.list.setSelectionMode(QListWidget.ExtendedSelection)
         self.list.currentRowChanged.connect(self.select)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
@@ -281,7 +371,7 @@ class Studio(QMainWindow):
         label(empty,'Нет источников. Добавьте свет:','heading').setAlignment(Qt.AlignCenter)
         create=row(empty)
         create.addStretch()
-        for i,k in enumerate(KINDS):
+        for i,k in enumerate(KINDS[:4]):
             tool(create,k,lighting.TYPES[i],lambda _,j=i:self.add(j))
         create.addStretch()
         left.addWidget(self.empty,1)
@@ -305,11 +395,21 @@ class Studio(QMainWindow):
         self.detail = label(left, 'Выберите объект в 3D')
         self.detail.setWordWrap(True)
         env=QWidget()
-        self.tabs.addTab(env,'Окружение')
+        env_scroll=QScrollArea()
+        env_scroll.setWidgetResizable(True)
+        env_scroll.setWidget(env)
+        self.tabs.addTab(env_scroll,'Окружение')
         environment=QVBoxLayout(env)
         environment.setContentsMargins(8,4,8,4)
         environment.setSpacing(4)
         self.view = View()
+        self.compare=Track()
+        self.compare.setRange(0,100)
+        self.compare.setValue(50)
+        self.compare.setToolTip('Слева — без света, справа — результат')
+        self.compare.valueChanged.connect(self.compare_at)
+        self.compare.hide()
+        center.addWidget(self.compare)
         self.view.picked.connect(self.pick)
         self.view.notice.connect(self.notify)
         self.view.moved.connect(self.changed)
@@ -396,6 +496,7 @@ class Studio(QMainWindow):
         self.basic=Group(props,'Основное',self.settings)
         self.shape=Group(props,'Форма',self.settings)
         self.energy=Group(props,'Интенсивность',self.settings)
+        self.effects=Group(props,'Эффекты',self.settings)
         basic=self.basic.rows
         self.name = QLineEdit()
         self.name.editingFinished.connect(self.rename)
@@ -438,6 +539,16 @@ class Studio(QMainWindow):
         self.rows['bar_height'].setToolTip('Толщина горизонтальной полосы в блоках')
         self.link=compact(form,'chain','Связать пропорции',lambda on:self.edit('linked',on),toggle=True)
         self.link.setFixedWidth(26)
+        self.two_sided=QCheckBox('Светить с двух сторон')
+        self.two_sided.clicked.connect(lambda on:self.edit('two_sided',on))
+        self.effects.rows.addWidget(self.two_sided)
+        for k,text,lo,hi,step in [('blend','Край конуса',0,1,.01),('softness','Мягкость тени',0,1,.025),
+                                   ('emission','Свечение',0,8,.05),('spill','Отсвет',0,8,.05),
+                                   ('falloff','Спад',.05,5,.05),('pulse','Пульсация',0,1,.01),('speed','Частота, Гц',0,12,.1)]:
+            self.slider(self.effects.rows,text,k,spin(lo,hi,step,lambda v,key=k:self.edit(key,v)))
+        self.rows['softness'].setToolTip('После запекания. Сглаживание границы тени.')
+        self.rows['blend'].setToolTip('Доля радиуса между внутренним и внешним краями светового конуса')
+        button(self.effects.rows,'Температура, K…',self.temperature)
         self.transform=QWidget()
         self.transform.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
         center.addWidget(self.transform)
@@ -476,6 +587,18 @@ class Studio(QMainWindow):
             label(col,title)
             setattr(self,key,button(col,'',lambda _,k=key:self.tint(k),'hex'))
         self.fog.setToolTip('Цвет дымки')
+        self.quality=QComboBox()
+        self.quality.addItems(['Без лучей','Быстро · 8','Обычно · 16','Высоко · 32'])
+        self.quality.activated.connect(lambda i:self.edit('steps',(0,8,16,32)[i],True))
+        environment.addWidget(self.quality)
+        for k,text,lo,hi,step in [('fog_start','Начало',0,192,.1),('fog_end','Дальность',0,192,.1),
+                                   ('fog_height','Высота дымки',0,128,.1),('dust','Пыль в лучах',0,1,.01),
+                                   ('bounce','Отражения',0,8,.05),('exposure','Экспозиция',-4,4,.05),
+                                   ('contrast','Контраст',0,3,.025),('saturation','Насыщенность',0,3,.025),
+                                   ('warmth','Теплота',-1,1,.01),('grain','Зерно',0,.3,.005),
+                                   ('vignette','Виньетка',0,1,.01)]:
+            if k=='exposure':label(environment,'Цвет и оптика','section')
+            self.slider(environment,text,k,spin(lo,hi,step,lambda v,key=k:self.edit(key,v,True)))
         environment.addStretch()
         self.sky.setToolTip('Фон предпросмотра. В игре небо управляется Minecraft.')
         right.addStretch()
@@ -486,7 +609,8 @@ class Studio(QMainWindow):
         for key,word in [('Shift','точно'),('Ctrl','шаг'),('WASD','полёт'),('Q/E','высота'),('H','ручки')]:
             label(footer,key,'key')
             label(footer,word+'  ')
-        label(footer,'GLSL · без запекания теней')
+        self.bake_button=button(footer,'Запечь тени…',self.start_bake)
+        self.bake_button.setToolTip('Blender Cycles · прямые тени и непрямой свет выбранной локации')
         QShortcut('Ctrl+M',self,activated=self.region)
         QShortcut('Ctrl+E',self,activated=self.export)
         QShortcut('Ctrl+D',self,activated=self.duplicate)
@@ -511,6 +635,7 @@ class Studio(QMainWindow):
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
+        self.pack_title()
         self.coordinate_layout()
         for i,b in enumerate(self.creators):
             b.setText(' '+lighting.TYPES[i] if self.width()>=1240 else '')
@@ -523,10 +648,16 @@ class Studio(QMainWindow):
         self.tr.setDirection(QHBoxLayout.LeftToRight if wide else QHBoxLayout.TopToBottom)
         self.tr.setSpacing(16 if wide else 4)
 
+    def pack_title(self):
+        if self.p:
+            self.projectbtn.setText(f"Локации: {1+len(self.p['locations'])} · Паки: {len(self.p['packs'])}"
+                                    if self.width()>=1120 else 'Локации')
+
     def tab_changed(self,index):
         self.tabs.setMinimumHeight(184 if index==2 else 154)
 
     def default_value(self,key):
+        if key in lighting.ENV:return lighting.ENV[key]
         if key=='ambient':return .65
         if key=='haze':return .028
         return lighting.light(self.current()['kind'],[],[])[key]
@@ -570,7 +701,9 @@ class Studio(QMainWindow):
         self.scrubbing=False
 
     def snapshot(self):
-        return ({k:deepcopy(self.p[k]) for k in ('lights','ambient','haze','fog','sky')},self.list.currentRow())
+        state={k:deepcopy(self.p[k]) for k in ('lights','ambient','haze','fog','sky','cameras',*lighting.ENV)}
+        state['bake']=self.p['bake']
+        return state,self.list.currentRow()
 
     def history_state(self):
         self.back.setEnabled(bool(self.history))
@@ -657,11 +790,127 @@ class Studio(QMainWindow):
         return not self.dirty or QMessageBox.question(self,'Проект','Отбросить несохранённые изменения?')==QMessageBox.Yes
 
     def closeEvent(self,e):
-        if self.job or not self.confirm():e.ignore()
+        if self.render:
+            self.render.requestInterruption()
+            self.notify('Отмена запекания… Закройте окно после завершения.')
+            e.ignore()
+        elif self.job or not self.confirm():e.ignore()
         else:
             self.settings.setValue('columns',self.body.saveState())
             self.settings.setValue('panels',self.side.saveState())
+            self.recovery.unlink(missing_ok=True)
             e.accept()
+
+    def fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized() if self.was_maximized else self.showNormal()
+        else:
+            self.was_maximized=self.isMaximized()
+            self.showFullScreen()
+
+    def compare_at(self,value):
+        self.view.split=value
+        self.view.update()
+
+    def toggle_compare(self):
+        enabled=self.compare.isHidden()
+        self.compare.setVisible(enabled)
+        self.compare_at(self.compare.value() if enabled else 0)
+
+    def batch(self,key,value):
+        if not self.p or self.job:return
+        indices=[i.row() for i in self.list.selectedIndexes()]
+        if not indices:return
+        self.record()
+        for i in indices:
+            light=self.p['lights'][i]
+            light[key]=value
+            self.list.itemWidget(self.list.item(i)).sync(light)
+        self.select(self.list.currentRow())
+        self.changed()
+
+    def group_lights(self):
+        if not self.current():return
+        name,ok=QInputDialog.getText(self,'Группа','Название (пустое — убрать из группы)',
+                                     text=self.current().get('group',''))
+        if ok:self.batch('group',name.strip())
+
+    def select_group(self):
+        if not self.p:return
+        names=sorted({l['group'] for l in self.p['lights'] if l.get('group')})
+        if not names:return self.notify('Выделите источники с Ctrl и назначьте группу')
+        name,ok=QInputDialog.getItem(self,'Группа','Выделить',names,0,False)
+        if ok:
+            indices=[i for i,l in enumerate(self.p['lights']) if l.get('group')==name]
+            self.list.clearSelection()
+            self.list.setCurrentRow(indices[0])
+            for i in indices:self.list.item(i).setSelected(True)
+
+    def apply_look(self,values):
+        if not self.p or self.job:return
+        self.record()
+        self.p.update(values)
+        self.select(self.list.currentRow())
+        self.changed()
+
+    def save_look(self):
+        if not self.p:return
+        name,ok=QInputDialog.getText(self,'Пресет окружения','Название')
+        if not ok or not name.strip():return
+        looks=json.loads(self.settings.value('looks','{}'))
+        looks[name.strip()]={k:self.p[k] for k in ('ambient','haze','fog','sky',*lighting.ENV)}
+        self.settings.setValue('looks',json.dumps(looks))
+
+    def load_look(self):
+        looks=json.loads(self.settings.value('looks','{}'))
+        if not looks:return self.notify('Сначала сохраните пресет окружения')
+        name,ok=QInputDialog.getItem(self,'Мои пресеты','Окружение',list(looks),0,False)
+        if ok:self.apply_look(looks[name])
+
+    def save_camera(self):
+        if not self.p:return
+        name,ok=QInputDialog.getText(self,'Сохранить ракурс','Название')
+        if ok and name.strip():
+            self.record()
+            self.p['cameras'][name.strip()]=self.p['camera'].copy()
+            self.changed()
+
+    def restore_camera(self):
+        if not self.p or not self.p['cameras']:return self.notify('Нет сохранённых ракурсов')
+        cams=self.p['cameras']
+        name,ok=QInputDialog.getItem(self,'Ракурсы','Камера',list(cams),0,False)
+        if ok:
+            self.p['camera']=cams[name].copy()
+            self.changed()
+
+    def reload_world(self):
+        if self.job or not self.p:return
+        project=deepcopy(self.p)
+        for row in [project,*project['locations']]:row['bake']=None
+        self.load(project,self.path,True)
+
+    def save_copy(self):
+        if self.dirty and self.p and not self.job and not self.view.handles.drag:
+            try:store(self.recovery,self.p)
+            except Exception as exc:self.notify('Автосохранение: '+str(exc))
+
+    def recover(self):
+        files=sorted(STORAGE.glob('recovery-*.lumen'),key=lambda f:f.stat().st_mtime,reverse=True)
+        self.choose_project([str(f) for f in files],True)
+
+    def open_recent(self):
+        self.choose_project(self.recent,False)
+
+    def choose_project(self,files,recover):
+        if self.job:return
+        if not files:return self.notify('Список пуст')
+        name,ok=QInputDialog.getItem(self,'Открыть проект','Файл',files,0,False)
+        if ok and self.confirm():self.read_project(name,recover)
+
+    def remember(self):
+        if self.path:
+            self.recent=[str(self.path)]+[x for x in self.recent if x!=str(self.path)][:9]
+            self.settings.setValue('recent',self.recent)
 
     def region(self):
         if self.job:return
@@ -674,10 +923,11 @@ class Studio(QMainWindow):
             try:pt = world.player(folder)
             except Exception as exc:return self.error(exc)
             bounds = [*(pt-[8,4,8]),*(pt+[8,10,8])]
-        dialog = Region(folder,bounds,self)
+        dialog = Region(folder,bounds,self,self.p['dimension'] if self.p else 'overworld')
         if dialog.exec() and self.confirm():
             b = dialog.bounds()
-            self.load(lighting.project(dialog.folder,b,dialog.folder==world.SAMPLE and b==world.BOUNDS))
+            sample=dialog.dimension=='overworld' and dialog.folder==world.SAMPLE and b==world.BOUNDS
+            self.load(dict(lighting.project(dialog.folder,b,sample),dimension=dialog.dimension))
 
     def assembly(self):
         if self.job or not self.p:return
@@ -702,6 +952,7 @@ class Studio(QMainWindow):
         job.deleteLater()
         if isinstance(job.result,Exception):return self.error(job.result)
         self.p,self.path = job.p,job.path
+        self.remember()
         self.history.clear()
         self.future.clear()
         self.history_state()
@@ -709,7 +960,7 @@ class Studio(QMainWindow):
         self.view.install(job.result,self.p)
         self.place = None
         self.title.setText(Path(self.p['world']).name+'  /  '+self.p['title'])
-        self.projectbtn.setText(f"Локации: {1+len(self.p['locations'])} · Паки: {len(self.p['packs'])}")
+        self.pack_title()
         self.title.setToolTip(self.title.text())
         _,_,objects,stats,issues = job.result
         self.info.setText(f"{stats['blocks']} блоков  ·  {stats['display']} Display")
@@ -721,6 +972,7 @@ class Studio(QMainWindow):
         self.cut.setValue(self.cut.maximum())
         self.slice(self.cut.value())
         self.refresh(0)
+        self.bake_state()
         self.dirty = job.modified
         if self.view.error or issues:self.notify(self.view.error or '; '.join(issues))
         self.view.setFocus()
@@ -776,10 +1028,22 @@ class Studio(QMainWindow):
         self.deletebtn.setEnabled(bool(l))
         self.copybtn.setEnabled(bool(l))
         self.transform.setEnabled(bool(l))
-        directed=bool(l and l['kind'])
+        directed=bool(l and l['kind'] not in (0,6))
         area=bool(l and l['kind'] in lighting.AREA)
         self.scalebtn.setEnabled(area)
         self.shape.setVisible(directed)
+        kind=l['kind'] if l else -1
+        self.effects.setVisible(bool(l))
+        self.two_sided.setVisible(kind in (3,5))
+        self.two_sided.setChecked(bool(l and l['two_sided']))
+        self.rows['radius'].setVisible(kind!=4)
+        self.rows['blend'].setVisible(kind==1)
+        self.rows['softness'].setVisible(kind<6)
+        self.rows['emission'].setVisible(kind not in (4,6,7))
+        self.rows['spill'].setVisible(kind<6)
+        self.rows['falloff'].setVisible(kind not in (4,6,7))
+        self.captions['power'].setText('Плотность' if kind>=6 else 'Мощность')
+        self.captions['radius'].setText('Глубина' if kind==7 else 'Радиус' if kind==6 else 'Дальность')
         window=bool(l and l['kind']==2)
         self.bars.setVisible(window)
         self.bars.setChecked(window and l['bars'])
@@ -787,7 +1051,8 @@ class Studio(QMainWindow):
         self.link.setVisible(area)
         self.link.setChecked(area and l['linked'])
         self.rows['height'].setVisible(area)
-        self.rows['width'].setVisible(directed)
+        self.rows['width'].setVisible(directed and kind!=4)
+        self.shape.setVisible(directed and kind!=4)
         self.rows['volume'].setVisible(bool(l and l['kind'] in (1,2)))
         self.captions['width'].setText('Ширина' if area else 'Раскрытие')
         self.rows['width'].setToolTip('От центра до края в блоках' if area else 'Прирост радиуса конуса на блок пути (тангенс полуугла)')
@@ -811,7 +1076,7 @@ class Studio(QMainWindow):
             self.enabled.setChecked(l['enabled'])
             for (key,i),v in self.coords.items():v.setValue(l[key][i]+self.p['bounds'][i])
             for k in ('width','volume'):
-                active=l['kind'] in ((1,2,3) if k=='width' else (1,2))
+                active=l['kind'] in ((1,*lighting.AREA) if k=='width' else (1,2))
                 self.values[k].setEnabled(active)
                 self.sliders[k].setEnabled(active)
             swatch(self.color,l['color'])
@@ -824,6 +1089,7 @@ class Studio(QMainWindow):
             elif l and k in l:v.setValue(l[k])
         swatch(self.fog,self.p['fog'])
         swatch(self.sky,self.p['sky'])
+        self.quality.setCurrentIndex((0,8,16,32).index(self.p['steps']))
         self.syncing = False
 
     def show_bars(self,on):
@@ -831,7 +1097,74 @@ class Studio(QMainWindow):
 
     def changed(self):
         self.dirty = True
+        self.bake_state()
         self.view.update()
+
+    def temperature(self):
+        if not self.current():return
+        value,ok=QInputDialog.getInt(self,'Цвет света','Температура, K',3200,1000,40000,50)
+        if not ok:return
+        t=value/100
+        r=255 if t<=66 else 329.6987*(t-60)**(-.1332048)
+        g=99.4708*np.log(t)-161.1196 if t<=66 else 288.1222*(t-60)**(-.0755148)
+        b=255 if t>=66 else 0 if t<=19 else 138.5177*np.log(t-10)-305.0448
+        self.edit('color','#'+''.join(f'{round(c):02x}' for c in np.clip([r,g,b],0,255)))
+        self.select(self.list.currentRow())
+
+    def bake_state(self):
+        if self.render:return
+        text='Запечь тени…'
+        if self.p and self.p.get('bake'):
+            text='Тени · '+self.p['bake']['quality'] if bake.active(self.p) else 'Обновить тени…'
+        self.bake_button.setText(text)
+
+    def forget_bake(self):
+        if self.p and self.p['bake']:
+            self.record()
+            self.p['bake']=None
+            self.changed()
+
+    def start_bake(self):
+        if self.render:
+            self.render.requestInterruption()
+            return
+        if self.job or not self.p:return
+        exe=self.settings.value('blender',bake.executable())
+        if not exe or not Path(exe).is_file():
+            exe=QFileDialog.getOpenFileName(self,'Выберите Blender 5.0','','Blender (blender.exe)')[0]
+            if not exe:return
+            self.settings.setValue('blender',exe)
+        options=[q+' · '+device for q in bake.PRESETS for device in ('GPU','CPU')]
+        choice,ok=QInputDialog.getItem(self,'Тени и отражения','Качество и устройство Cycles',options,0,False)
+        if not ok:return
+        self.bake_button.setText('Отменить расчёт')
+        self.stop_bake.setEnabled(True)
+        self.notify('Подготовка снимка для Blender…')
+        self.render=job=RenderJob(self)
+        job.exe=exe
+        job.quality,device=choice.split(' · ')
+        job.gpu=device=='GPU'
+        job.project=self.p
+        job.row=deepcopy(lighting.location(self.p))
+        job.data=self.view.data
+        job.stage.connect(self.notify)
+        job.finished.connect(self.bake_done)
+        job.start()
+
+    def bake_done(self):
+        job,self.render=self.render,None
+        job.deleteLater()
+        self.stop_bake.setEnabled(False)
+        self.bake_state()
+        if job.isInterruptionRequested() or isinstance(job.result,InterruptedError):return self.notify('Расчёт отменён')
+        if isinstance(job.result,Exception):return self.error(job.result)
+        result,cached=job.result
+        if job.project is not self.p or result['signature']!=bake.signature(self.p):
+            return self.notify('Сцена изменилась. Старый расчёт сохранён в кеше.')
+        self.record()
+        self.p['bake']=result
+        self.changed()
+        self.notify(('Кеш' if cached else 'Cycles')+f" · {result['device']} · {result['faces']} граней")
 
     def edit(self,k,v,env=False):
         target = self.p if env else self.current()
@@ -963,14 +1296,18 @@ class Studio(QMainWindow):
         if self.job:return
         name = QFileDialog.getOpenFileName(self,'Проект',str(ROOT),'LumenCraft (*.lumen)')[0]
         if not name or not self.confirm():return
+        self.read_project(name)
+
+    def read_project(self,name,recover=False):
         try:
             p = json.loads(Path(name).read_text('utf8'))
             lighting.migrate(p)
+            path=None if recover else Path(name)
             if p['packs']:
                 dialog=Assembly(self,p)
                 if not dialog.exec():return
-                self.load(dialog.p,Path(name),dialog.p!=p)
-            else:self.load(p,Path(name))
+                self.load(dialog.p,path,recover or dialog.p!=p)
+            else:self.load(p,path,recover)
         except Exception as exc:self.error(exc)
 
     def save(self,as_new=False):
@@ -981,21 +1318,58 @@ class Studio(QMainWindow):
             if not name:return
             dest = Path(name)
         try:
-            tmp = dest.with_suffix('.lumen.tmp')
-            tmp.write_text(json.dumps(self.p,ensure_ascii=False,indent=2,allow_nan=False),'utf8')
-            tmp.replace(dest)
+            store(dest,self.p)
             self.path,self.dirty = dest,False
+            self.remember()
+            self.recovery.unlink(missing_ok=True)
             self.notify('Сохранено: '+str(dest))
         except Exception as exc:self.error(exc)
+
+    def install_pack(self):
+        if not self.p:return
+        profile=Path(self.p['world']).parent.parent
+        folder=QFileDialog.getExistingDirectory(self,'Папка resourcepacks',str(profile/'resourcepacks'))
+        if folder:self.build_pack(Path(folder)/'LumenCraft.zip')
+
+    def copy_world(self):
+        if not self.p:return
+        source=Path(self.p['world']).resolve()
+        folder=QFileDialog.getExistingDirectory(self,'Куда скопировать закрытый мир?',str(source.parent))
+        if not folder:return
+        dest=Path(folder).resolve()/(source.name+' - LumenCraft')
+        try:
+            if dest.exists() or source in dest.parents:raise ValueError('Нужна новая папка вне исходного мира')
+            if not (source/'level.dat').is_file():raise ValueError('Нет level.dat')
+            shutil.copytree(source,dest,symlinks=True,ignore=shutil.ignore_patterns('session.lock'))
+            if (dest/'resources.zip').is_symlink():raise ValueError('resources.zip — символическая ссылка')
+            self.build_pack(dest/'resources.zip')
+        except Exception as exc:self.error(exc)
+
+    def build_pack(self,path):
+        stale=[row['title'] for row in lighting.locations(self.p) if row['bake'] and not bake.active(row)]
+        if stale and QMessageBox.question(self,'Обновите тени','Продолжить без запекания для: '
+                +', '.join(stale)+'?')!=QMessageBox.Yes:return
+        dialog=QProgressDialog('Сборка и проверка ZIP…','Отменить',0,100,self)
+        dialog.setMinimumDuration(0)
+        dialog.setWindowTitle('LumenCraft Studio')
+        job=ExportJob(self)
+        job.project,job.jar,job.path=deepcopy(self.p),self.jar,path
+        job.progress.connect(dialog.setValue)
+        job.finished.connect(dialog.accept)
+        dialog.canceled.connect(job.requestInterruption)
+        job.start()
+        if not dialog.exec():job.requestInterruption()
+        job.wait()
+        dialog.deleteLater()
+        job.deleteLater()
+        if isinstance(job.result,InterruptedError):return self.notify('Сборка отменена')
+        if job.result:return self.error(job.result)
+        self.notify('Собран ресурс-пак: '+str(path))
 
     def export(self):
         if not self.p:return
         name = QFileDialog.getSaveFileName(self,'Собрать ресурс-пак',str(ROOT/'LumenCraft.zip'),'ZIP (*.zip)')[0]
-        if name:
-            try:
-                lighting.export(self.p,self.jar,Path(name))
-                self.notify('Собран ресурс-пак: '+name)
-            except Exception as exc:self.error(exc)
+        if name:self.build_pack(Path(name))
 
 
 def app():

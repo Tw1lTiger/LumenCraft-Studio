@@ -46,7 +46,7 @@ class Handles(QWidget):
         if self.index<0 or self.index>=len(v.project['lights']):return marks,{},None
         light=v.project['lights'][self.index]
         if not light.get('visible',True):return marks,{},None
-        target=project(light['target']) if light['kind'] else None
+        target=project(light['target']) if light['kind'] not in (0,6) else None
         if self.mode in ('rotate','scale'):return marks,{},target
         pivot=target if self.mode=='target' else marks.get(self.index)
         arrows={}
@@ -245,7 +245,7 @@ class Handles(QWidget):
         if np.linalg.norm(delta)<.0001:delta=np.array([0.,-1.,0.])
         rot=rotation(axis,degrees)
         light['target']=(d['pos']+rot@delta).tolist()
-        if light['kind'] in (2,3):
+        if light['kind'] in lighting.AREA:
             # Rotate the rectangle as well as its normal, including pure roll.
             n=delta/np.linalg.norm(delta)
             r=reference(n)
