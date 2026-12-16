@@ -3,53 +3,74 @@ from functools import lru_cache
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor
 
-COAL, STONE, IRON, SILVER = '#151618', '#222427', '#33363a', '#51555b'
-GROUND, PANEL, FIELD, EDGE = STONE, '#1d1f21', COAL, IRON
-INK, MUTED, ACCENT = '#f1f1ef', '#b9bec3', '#ffca68'
-AXES = ['#ff6967', '#86e66a', '#63afff']
+# Primitives → semantic roles → component tokens (also used by QPainter).
+COAL, STONE, IRON, SILVER = '#15161a', '#232428', '#34363c', '#4a4d55'
+GRAPHITE, BLACK, WHITE, ASH, DUST = '#1a1b1e','#0e0f11','#e6e8ec','#9aa0aa','#5b606a'
+EMERALD, REDSTONE, LAPIS, GOLD = '#2fbf5b','#d4372c','#3a6fe0','#f5c542'
+GROUND, PANEL, FIELD, EDGE = GRAPHITE, STONE, COAL, IRON
+INK, MUTED, ACCENT, PRIMARY, FOCUS, DANGER = WHITE, ASH, GOLD, EMERALD, LAPIS, REDSTONE
+AXES = ['#ff7062', '#72dc89', '#75a7ff']
+TRACK, FILL, HANDLE, SLOT, SHADOW = FIELD, PRIMARY, INK, PANEL, BLACK
+TOKENS=dict(ground=GROUND,panel=PANEL,field=FIELD,edge=EDGE,silver=SILVER,
+            accent=ACCENT,ink=INK,muted=MUTED,shadow=SHADOW,action=PRIMARY,
+            focus=FOCUS,disabled=DUST,danger=DANGER,slot=SLOT)
 STYLE = """
-QWidget {background:@ground;color:@ink;font:13px 'Segoe UI';selection-background-color:#655132}
+QWidget {background:@panel;color:@ink;font:13px 'Inter';selection-background-color:@focus;border-radius:0}
+QWidget#base,QSplitter {background:@ground}
 QLabel {background:transparent}
-QLabel#heading {font:600 14px 'Segoe UI';color:@ink}
+QLabel#heading {font:600 13px 'Inter'}
 QLabel#minor {color:@muted;font-size:12px}
-QLabel#brand {font:700 16px 'Segoe UI'}
-QLabel#section {background:@edge;padding:5px 9px;font-weight:600}
+QLabel#brand {font:14px 'Press Start 2P'}
+QLabel#section,QPushButton#fold {font:10px 'Press Start 2P';text-align:left;padding:2px 6px}
+QLabel#section {background:@edge;min-height:24px}
+QLabel#key {background:@edge;border:solid @shadow;border-width:0 2px 2px 0;padding:1px 5px;font:600 12px 'Inter'}
+QLabel#line {background:@silver}
+QLabel#scrub:hover {color:@accent}
+QWidget#hud {background:rgba(21,22,26,225)}
+QLabel#stats {background:rgba(21,22,26,200);padding:4px 8px;font:12px 'JetBrains Mono'}
+QWidget#lightrow,QWidget#lightrow QLabel,QWidget#lightrow QPushButton {background:transparent}
+QWidget#lightrow QPushButton:hover {background:@silver}
 QMenuBar,QMenu,QTabWidget::pane,QListWidget,QScrollArea {background:@panel;border:0}
 QMenuBar::item {padding:5px 10px;background:transparent}
 QMenu::item {padding:6px 26px 6px 12px}
 QMenu::item:selected,QMenuBar::item:selected {background:@edge}
-QSplitter::handle {background:@field}
-QPushButton {background:@edge;border:1px solid @field;border-top:2px solid @silver;
- border-left:2px solid #45494e;border-bottom:2px solid #101113;padding:4px 8px;min-height:17px}
-QPushButton#tool {background:transparent;border:1px solid transparent;padding:4px 6px}
-QPushButton:hover,QPushButton#tool:hover,QListWidget::item:hover {background:#43474c}
-QPushButton:checked,QPushButton#tool:checked,QPushButton:pressed {
- background:@field;border:1px solid @field;border-bottom:1px solid @accent;color:@accent}
-QPushButton#gold {font-weight:700;background:#98ce74;color:#122312;border-top:2px solid #c2eb9e;
- border-left:2px solid #b8df8b;border-bottom:3px solid #50743e;padding:6px 14px}
-QPushButton#gold:hover {background:#b6df87}
-QPushButton#gold:pressed {background:#87b75c;border-top-color:#56713a}
-QPushButton:focus,QLineEdit:focus,QDoubleSpinBox:focus,QSpinBox:focus {border-bottom:1px solid @accent}
-QLineEdit,QDoubleSpinBox,QSpinBox {background:@field;border:1px solid #111213;
- border-bottom:1px solid #494b50;padding:4px 6px;min-height:17px}
-QDoubleSpinBox,QSpinBox {font:14px 'Consolas'}
-QTabBar::tab {background:@panel;border-bottom:1px solid @edge;padding:7px 13px;color:@muted}
-QTabBar::tab:selected {background:@ground;border-bottom-color:@accent;color:@ink}
-QListWidget {outline:none;padding:3px}
-QListWidget::item {padding:4px 7px;border-bottom:1px solid transparent}
-QListWidget::item:selected {background:#393a3c;color:@ink;border-bottom:1px solid @accent}
-QSlider::groove:horizontal {height:5px;background:@field}
-QSlider::sub-page:horizontal {background:#a3a9ae}
-QSlider::handle:horizontal {background:#dedede;width:9px;margin:-5px 0;border:1px solid #101010}
-QSlider::handle:horizontal:hover {background:@accent}
+QSplitter::handle {background:@shadow}
+QSplitter::handle:hover {background:@focus}
+QPushButton {background:@edge;border:2px solid @shadow;border-top-color:@silver;
+ border-left-color:@silver;padding:0 6px;min-height:20px}
+QPushButton#tool {padding:0 4px}
+QPushButton#small {border-color:transparent;padding:0}
+QPushButton#slot {background:@field;border-color:@silver;border-left-color:@shadow;border-top-color:@shadow;padding:2px}
+QPushButton:hover,QPushButton#slot:hover,QPushButton#tool:hover,QPushButton#fold:hover {background:@silver}
+QPushButton:focus,QPushButton#small:focus,QLineEdit:focus,QDoubleSpinBox:focus,QSpinBox:focus,QListWidget:focus {border-color:@focus}
+QPushButton:checked,QPushButton#slot:checked,QPushButton#tool:checked {background:@slot;border:2px solid @ink}
+QPushButton:pressed,QPushButton#slot:pressed {background:@field;border-top-color:@shadow;border-left-color:@shadow}
+QPushButton#gold {font-weight:700;background:@action;color:@shadow;border-top-color:#72dc89;
+ border-left-color:#72dc89;border-bottom-color:#156c37;padding:0 16px}
+QPushButton#gold:hover {background:#72dc89}
+QPushButton#gold:pressed {background:#279e50;border-top-color:#156c37}
+QPushButton#delete:hover {background:@danger}
+QLineEdit,QDoubleSpinBox,QSpinBox,QListWidget {background:@field;border:2px solid @edge;
+ border-top-color:@shadow;border-left-color:@shadow;padding:0 4px;min-height:20px}
+QDoubleSpinBox,QSpinBox,QPushButton#hex {font:13px 'JetBrains Mono'}
+QLineEdit:hover,QDoubleSpinBox:hover,QSpinBox:hover {border-bottom-color:@muted}
+QTabBar::tab {background:@ground;padding:6px 8px;color:@muted;border-bottom:2px solid @shadow}
+QTabBar::tab:hover {color:@ink;background:@edge}
+QTabBar::tab:selected {background:@panel;color:@ink;border-bottom:2px solid @ink}
+QListWidget {outline:none;padding:0}
+QListWidget::item {height:24px;padding:0 4px;border:2px solid transparent}
+QListWidget::item:hover {background:@edge}
+QListWidget::item:selected {background:@panel;color:@ink;border:2px solid @ink}
+QCheckBox {min-height:24px;spacing:6px}
+QCheckBox:hover,QCheckBox:focus {color:@accent}
 QScrollBar:vertical {background:@panel;width:11px;margin:0}
 QScrollBar::handle:vertical {background:@silver;min-height:30px}
 QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0}
 QToolTip {background:@field;color:@ink;border:1px solid @silver;padding:5px}
-QWidget:disabled {color:#94979b}
+QWidget:disabled {color:@disabled}
+QPushButton:disabled {background:@ground;border-color:@field}
 """
-for key, value in dict(ground=GROUND,panel=PANEL,field=FIELD,edge=EDGE,silver=SILVER,
-                       accent=ACCENT,ink=INK,muted=MUTED).items():
+for key, value in TOKENS.items():
     STYLE = STYLE.replace('@'+key,value)
 
 ART = {
@@ -75,15 +96,27 @@ ART['chain']=['.......SSSS.','......SS..SS','.....SS....S','.....S..w..S','.....
 ART['scale']=['.......wwwww','.........www','........ww.w','.......ww..w','......ww...w','.....ww.....','....ww......','w..ww.......','w.ww........','www.........','wwwww.......','............']
 KINDS=('lamp','spot','window','screen')
 
-@lru_cache(maxsize=80)
+ART['on']=['....gggg....','..gggggggg..','.gg......gg.','.g.......gg.','gg...gg...gg','gg..gggg..gg','gg..gggg..gg','gg...gg...gg','.gg......gg.','.gg......gg.','..gggggggg..','....gggg....']
+ART['off']=[r.replace('g','s') for r in ART['on']]
+ART['off'][4:8]=['ss........ss']*4
+ART['closed']=['............']*4+['ww........ww','.ww......ww.','..wwwwwwww..','.ww..ww..ww.','.....ww.....']+['............']*3
+ART['down']=['............']*4+['.wwwwwwwwww.','..wwwwwwww..','...wwwwww...','....wwww....','.....ww.....']+['............']*3
+ART['right']=[''.join(c) for c in zip(*ART['down'])]
+ART['zip']=['.....ss.....','.....ss.....','.....ss.....','..s..ss..s..','..ssssssss..','...ssssss...','....ssss....','.....ss.....','............','.ss......ss.','.ssssssssss.','.ssssssssss.']
+@lru_cache(maxsize=128)
 def icon(key, tint=ACCENT):
     colors=dict(w=INK,W='#fff4ae',A=tint,B='#a16129',s='#797e89',S='#bdc6cd',
                 g='#69a73d',G='#9ad361',b='#a67551',y='#79d7ff',Y='#4899dd',r=AXES[0])
-    pix=QPixmap(24,24)
-    pix.fill(Qt.transparent)
-    painter=QPainter(pix)
-    for j,line in enumerate(ART[key]):
-        for i,c in enumerate(line):
-            if c!='.':painter.fillRect(i*2,j*2,2,2,QColor(colors[c]))
-    painter.end()
-    return QIcon(pix)
+    colors['g']=PRIMARY if key=='on' else colors['g']
+    colors['s']=SHADOW if key=='zip' else colors['s']
+    result=QIcon()
+    for scale in (1,2):
+        pix=QPixmap(16*scale,16*scale)
+        pix.fill(Qt.transparent)
+        painter=QPainter(pix)
+        pixels=[(i+2,j+2,c) for j,line in enumerate(ART[key]) for i,c in enumerate(line) if c!='.']
+        for x,y,c in pixels:painter.fillRect((x-1)*scale,(y-1)*scale,3*scale,3*scale,QColor(SHADOW))
+        for x,y,c in pixels:painter.fillRect(x*scale,y*scale,scale,scale,QColor(colors[c]))
+        painter.end()
+        result.addPixmap(pix)
+    return result

@@ -48,7 +48,7 @@ def main():
                '--exclude-module', 'sqlite3', '--exclude-module', 'matplotlib']
     for name in DATA:
         command += ['--add-data', f'{name};.']
-    command.append('main.py')
+    command += ['--add-data','fonts;fonts','main.py']
     print(' '.join(command))
     subprocess.run(command, cwd=ROOT, check=True)
     exe = ROOT / 'dist' / 'LumenCraft.exe'

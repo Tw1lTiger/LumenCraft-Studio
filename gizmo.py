@@ -40,10 +40,12 @@ class Handles(QWidget):
             return size+q[:2]/q[3]*size*[1,-1]
         marks={}
         for i,l in enumerate(v.project['lights']):
+            if not l.get('visible',True):continue
             pos=project(l['pos'])
             if pos is not None:marks[i]=pos
         if self.index<0 or self.index>=len(v.project['lights']):return marks,{},None
         light=v.project['lights'][self.index]
+        if not light.get('visible',True):return marks,{},None
         target=project(light['target']) if light['kind'] else None
         if self.mode in ('rotate','scale'):return marks,{},target
         pivot=target if self.mode=='target' else marks.get(self.index)
@@ -285,6 +287,22 @@ class Handles(QWidget):
         def line(a,b,col,width=2):
             q.setPen(QPen(QColor(col),width))
             q.drawLine(QPointF(*a),QPointF(*b))
+        if not self.drag:
+            _,front,right,up=self.view.basis()
+            center=np.array([58,self.height()-58])
+            labels={}
+            for i in np.argsort(abs(front)):
+                tip=center+np.array([right[i],-up[i]])*40
+                line(center,tip,COAL,5)
+                line(center,tip,AXES[i],3)
+                # Offset only the label, never the projected axis itself.
+                if any(np.max(abs(pt-tip))<20 for pt in labels.values()):
+                    tip=center+(tip-center)*.4
+                labels[i]=tip
+            for i,tip in labels.items():
+                q.fillRect(box(tip,9),QColor(COAL))
+                q.setPen(QColor(AXES[i]))
+                q.drawText(box(tip,9),Qt.AlignCenter,'XYZ'[i])
         if origin is not None:
             frame=self.frame()
             for side,(pt,*_) in frame.items():
@@ -309,9 +327,9 @@ class Handles(QWidget):
             l=self.view.project['lights'][i]
             q.setOpacity(1. if l['enabled'] or i==self.index else .55)
             q.setBrush(QColor(COAL))
-            q.setPen(QPen(QColor(INK if self.hover and self.hover[0]==i else l['color']),2 if i==self.index else 1))
+            q.setPen(QPen(QColor(INK if self.hover and self.hover[0]==i else ACCENT if i==self.index else l['color']),2 if i==self.index else 1))
             q.drawRect(box(p,13))
-            icon(KINDS[l['kind']],l['color']).paint(q,box(p,10).toRect())
+            icon(KINDS[l['kind']],l['color']).paint(q,box(p,8).toRect())
         q.setOpacity(1.)
         if self.mode=='rotate' and origin is not None:
             for axis,m in self.rings():

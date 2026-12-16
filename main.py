@@ -4,18 +4,19 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QThread, QSize, QTimer
-from PySide6.QtGui import QColor, QSurfaceFormat, QShortcut
+from PySide6.QtCore import Qt, QThread, QSize, QTimer, QSettings
+from PySide6.QtGui import QFontDatabase, QSurfaceFormat, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QListWidget, QLineEdit,
-    QDoubleSpinBox, QColorDialog, QFileDialog, QCheckBox, QMessageBox,
-    QScrollArea, QSlider, QSplitter, QTabWidget, QSizePolicy)
-from skin import STYLE, icon, AXES, KINDS
+    QDoubleSpinBox, QFileDialog, QCheckBox, QMessageBox,
+    QScrollArea, QSplitter, QTabWidget, QSizePolicy)
+from skin import STYLE, icon, AXES, KINDS, FIELD, PRIMARY, SILVER
+from controls import Number, Track, Scrub, Group, LightRow, Picker, swatch
 import lighting, scene, world
 from mapview import Region
 from viewport import View
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent
 
 
 class Loader(QThread):
@@ -43,12 +44,13 @@ def label(layout, text, style='minor'):
 
 def row(layout):
     r = QHBoxLayout()
+    r.setSpacing(4)
     layout.addLayout(r)
     return r
 
 
 def spin(start, end, step, callback):
-    v = QDoubleSpinBox()
+    v = Number()
     v.setButtonSymbols(QDoubleSpinBox.NoButtons)
     v.setAlignment(Qt.AlignRight)
     v.setDecimals(3)
@@ -62,17 +64,31 @@ def spin(start, end, step, callback):
 def tool(layout,key,title,callback,text='',toggle=False):
     b=button(layout,text,callback,'tool')
     b.setIcon(icon(key))
-    b.setIconSize(QSize(24,24))
+    b.setIconSize(QSize(32,32))
+    b.setFixedHeight(40)
     b.setToolTip(title)
     b.setAccessibleName(title)
     b.setCheckable(toggle)
     return b
 
 
+def divider(layout):
+    label(layout,'','line').setFixedSize(2,28)
+
+
+def compact(layout,key,title,callback,text='',toggle=False):
+    b=tool(layout,key,title,callback,text,toggle)
+    b.setIconSize(QSize(16,16))
+    b.setFixedHeight(26)
+    return b
+
+
 class Studio(QMainWindow):
-    def __init__(self):
+    def __init__(self,settings=None):
         super().__init__()
-        self.setWindowTitle('LumenCraft Studio   /   0.3 · Java 26.4')
+        self.settings=settings or QSettings('LumenCraft','Studio')
+        self.scrubbing=False
+        self.setWindowTitle('LumenCraft Studio   /   0.4 · Java 26.4')
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
         self.p = self.path = self.job = None
@@ -90,59 +106,84 @@ class Studio(QMainWindow):
             menu=self.menuBar().addMenu(title)
             for text,cb in actions:menu.addAction(text).triggered.connect(cb)
         container = QWidget()
+        container.setObjectName('base')
         self.setCentralWidget(container)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(6,3,6,4)
+        layout.setContentsMargins(4,4,4,4)
         layout.setSpacing(4)
         bar = row(layout)
-        bar.setSpacing(3)
-        label(bar,'').setPixmap(icon('lamp').pixmap(24,24))
-        label(bar,'LumenCraft  ', 'brand')
-        tool(bar,'world','Выбрать область мира',self.region,' Мир')
+        label(bar,'').setPixmap(icon('lamp').pixmap(32,32))
+        label(bar,'LumenCraft ', 'brand')
+        divider(bar)
+        tool(bar,'world','Выбрать область мира  ·  Ctrl+M',self.region,' Мир')
         tool(bar,'open','Открыть проект  ·  Ctrl+O',self.open)
         tool(bar,'save','Сохранить  ·  Ctrl+S',self.save)
-        bar.addSpacing(10)
+        divider(bar)
         self.back=tool(bar,'undo','Отменить правку света  ·  Ctrl+Z',self.undo)
         self.forward=tool(bar,'redo','Повторить  ·  Ctrl+Y',self.redo)
         bar.addStretch()
+        divider(bar)
         self.creators=[]
         for i,k in enumerate(KINDS):
             text=lighting.TYPES[i]
-            self.creators.append(tool(bar,k,'Добавить: '+text,lambda _,j=i:self.add(j),' '+text))
+            fn=lambda checked=False,j=i:self.add(j)
+            self.creators.append(tool(bar,k,f'Добавить: {text} · Alt+{i+1}',fn,' '+text))
+            self.creators[-1].setMinimumWidth(44)
+            QShortcut(f'Alt+{i+1}',self,activated=fn)
+        divider(bar)
         bar.addStretch()
-        button(bar, 'Собрать ZIP', self.export, 'gold')
-        body=QSplitter(Qt.Horizontal)
+        export=button(bar, ' Собрать ZIP', self.export, 'gold')
+        export.setIcon(icon('zip'))
+        export.setFixedHeight(40)
+        export.setToolTip('Собрать ресурс-пак  ·  Ctrl+E')
+        body=self.body=QSplitter(Qt.Horizontal)
         layout.addWidget(body,1)
         body.setChildrenCollapsible(False)
-        body.setHandleWidth(5)
+        body.setHandleWidth(6)
         canvas=QWidget()
+        canvas.setMinimumWidth(580)
         body.addWidget(canvas)
         center=QVBoxLayout(canvas)
         center.setContentsMargins(0,0,0,0)
         center.setSpacing(4)
-        side=QSplitter(Qt.Vertical)
+        side=self.side=QSplitter(Qt.Vertical)
         side.setChildrenCollapsible(False)
-        side.setHandleWidth(5)
-        side.setMinimumWidth(302)
+        side.setHandleWidth(6)
+        side.setMinimumWidth(320)
         body.addWidget(side)
         body.setStretchFactor(0,1)
         self.tabs=QTabWidget()
-        self.tabs.setMinimumHeight(126)
+        self.tabs.setMinimumHeight(154)
+        self.tabs.tabBar().setExpanding(True)
         side.addWidget(self.tabs)
         lights=QWidget()
         left=QVBoxLayout(lights)
-        left.setContentsMargins(3,3,3,3)
+        left.setContentsMargins(4,4,4,4)
+        left.setSpacing(4)
         self.tabs.addTab(lights,'Источники')
         self.list = QListWidget()
-        self.list.setIconSize(QSize(20,20))
         self.list.currentRowChanged.connect(self.select)
-        self.list.itemDoubleClicked.connect(lambda _:self.aim())
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         left.addWidget(self.list, 1)
+        self.empty=QWidget()
+        empty=QVBoxLayout(self.empty)
+        empty.setContentsMargins(0,0,0,0)
+        label(empty,'Нет источников. Добавьте свет:','heading').setAlignment(Qt.AlignCenter)
+        create=row(empty)
+        create.addStretch()
+        for i,k in enumerate(KINDS):
+            tool(create,k,lighting.TYPES[i],lambda _,j=i:self.add(j))
+        create.addStretch()
+        left.addWidget(self.empty,1)
         r = row(left)
-        self.count=label(r,'Нет источников')
+        self.count=label(r,'Свет')
+        self.slots=[label(r,'') for _ in range(lighting.LIMIT)]
+        for slot in self.slots:slot.setFixedSize(10,14)
         r.addStretch()
-        tool(r,'copy','Создать копию',self.duplicate,' Копия')
-        tool(r,'delete','Удалить источник',self.remove)
+        self.copybtn=compact(r,'copy','Создать копию · Ctrl+D',self.duplicate,' Копия')
+        self.deletebtn=compact(r,'delete','Удалить источник · Del',self.remove)
+        self.deletebtn.setObjectName('delete')
         geo=QWidget()
         self.tabs.addTab(geo,'Геометрия')
         left=QVBoxLayout(geo)
@@ -156,7 +197,11 @@ class Studio(QMainWindow):
         self.objects.itemClicked.connect(self.focus_object)
         self.detail = label(left, 'Выберите объект в 3D')
         self.detail.setWordWrap(True)
-        tools = row(center)
+        env=QWidget()
+        self.tabs.addTab(env,'Окружение')
+        environment=QVBoxLayout(env)
+        environment.setContentsMargins(8,4,8,4)
+        environment.setSpacing(4)
         self.view = View()
         self.view.picked.connect(self.pick)
         self.view.notice.connect(self.notify)
@@ -164,20 +209,38 @@ class Studio(QMainWindow):
         self.view.lightPicked.connect(self.pick_light)
         self.view.transformed.connect(self.sync_coords)
         self.view.committed.connect(self.commit_drag)
-        label(tools,'  Перспектива    /  ','heading')
+        overlay=QVBoxLayout(self.view)
+        overlay.setContentsMargins(8,8,8,8)
+        hud=QWidget()
+        hud.setObjectName('hud')
+        overlay.addWidget(hud)
+        tools=QHBoxLayout(hud)
+        tools.setContentsMargins(8,4,4,4)
+        tools.setSpacing(8)
+        label(tools,'Перспектива  /','heading')
         self.title=label(tools,'Сцена')
-        tools.addStretch()
+        self.title.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+        tools.setStretch(1,1)
         lit = button(tools, 'Освещение', self.preview,'tool')
+        lit.setToolTip('Переключить предпросмотр освещения · L')
         lit.setCheckable(True)
         lit.setChecked(True)
-        button(tools, 'Сброс вида', self.reset,'tool')
+        button(tools, 'Сброс вида', self.reset,'tool').setToolTip('Вернуть камеру и срез · Home')
         label(tools, 'Срез Y')
-        self.cut = QSlider(Qt.Horizontal)
+        self.cut = Track()
+        self.cut.setToolTip('Верхний видимый слой мира')
         self.cut.setFixedWidth(94)
         self.cut.valueChanged.connect(self.slice)
         tools.addWidget(self.cut)
+        self.cutlabel=label(tools,'—','heading')
+        self.cutlabel.setFixedWidth(32)
+        overlay.addStretch()
+        self.info=QLabel('Откройте область мира')
+        self.info.setObjectName('stats')
+        self.info.setAttribute(Qt.WA_TransparentForMouseEvents)
+        overlay.addWidget(self.info,0,Qt.AlignRight)
         work=row(center)
-        center.setStretch(1,1)
+        center.setStretch(0,1)
         rail=QVBoxLayout()
         work.addLayout(rail)
         self.movebtn=tool(rail,'move','Перемещение источника  ·  G',lambda:self.mode('pos'),toggle=True)
@@ -185,11 +248,16 @@ class Studio(QMainWindow):
         self.scalebtn=tool(rail,'scale','Размер площадного света  ·  B',lambda:self.mode('scale'),toggle=True)
         self.targetbtn=tool(rail,'target','Изменить направление  ·  T',lambda:self.mode('target'),toggle=True)
         rail.addSpacing(10)
-        self.snapbtn=tool(rail,'snap','Шаг ¼ блока или 15°  ·  Ctrl',self.snap,toggle=True)
+        self.snapbtn=tool(rail,'snap','Привязка · M · временно Ctrl',self.snap,toggle=True)
         tool(rail,'focus','Направить камеру на источник  ·  F',self.aim)
         self.visibility=tool(rail,'eye','Показать манипуляторы  ·  H',self.show_handles,toggle=True)
         self.visibility.setChecked(True)
         self.movebtn.setChecked(True)
+        for j in range(rail.count()):
+            b=rail.itemAt(j).widget()
+            if b:
+                b.setObjectName('slot')
+                b.setFixedSize(44,44)
         rail.addStretch()
         work.addWidget(self.view,1)
         scroll = QScrollArea()
@@ -200,26 +268,49 @@ class Studio(QMainWindow):
         side.addWidget(scroll)
         side.setStretchFactor(0,0)
         side.setStretchFactor(1,1)
-        side.setSizes([220,510])
-        body.setSizes([1030,340])
+        side.setSizes([192,510])
+        body.setSizes([1030,372])
+        for key,splitter in [('columns',body),('panels',side)]:
+            if self.settings.contains(key):splitter.restoreState(self.settings.value(key))
         right = QVBoxLayout(panel)
+        right.setContentsMargins(4,4,4,4)
         self.lightpanel = QWidget()
         right.addWidget(self.lightpanel)
         props = QVBoxLayout(self.lightpanel)
         props.setContentsMargins(0, 0, 0, 0)
-        self.heading = label(props, 'Свет', 'section')
+        props.setSpacing(4)
+        title=row(props)
+        self.typeicon=label(title,'')
+        self.heading=label(title,'Свет','heading')
+        self.heading.setTextFormat(Qt.PlainText)
+        self.heading.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+        title.setStretch(1,1)
+        self.typename=label(title,'')
+        self.basic=Group(props,'Основное',self.settings)
+        self.shape=Group(props,'Форма',self.settings)
+        self.energy=Group(props,'Интенсивность',self.settings)
+        basic=self.basic.rows
         self.name = QLineEdit()
         self.name.editingFinished.connect(self.rename)
-        props.addWidget(self.name)
-        r = row(props)
+        names=row(basic)
+        label(names,'Имя','field').setFixedWidth(100)
+        names.addWidget(self.name)
+        r = row(basic)
         self.enabled = QCheckBox('Включён')
         self.enabled.toggled.connect(lambda v:self.edit('enabled', v))
         r.addWidget(self.enabled)
-        self.color = button(r, 'Цвет света', lambda:self.tint('color'))
+        r.addStretch()
+        label(r,'Цвет')
+        self.color = button(r, '', lambda:self.tint('color'),'hex')
+        self.color.setToolTip('Цвет света')
         self.values = {}
         self.sliders={}
         self.rows={}
         self.captions={}
+        form=row(self.shape.rows)
+        dimensions=QVBoxLayout()
+        dimensions.setSpacing(4)
+        form.addLayout(dimensions,1)
         for k, text, lo, hi, step in [('power','Мощность',0,25,.1),('radius','Дальность',.01,128,.1),
                                       ('width','Ширина',.001,32,.025),('height','Высота',.0005,32,.025),
                                       ('volume','Яркость луча',0,5,.05)]:
@@ -227,72 +318,117 @@ class Studio(QMainWindow):
             if k in ('width','height'):
                 field.setDecimals(4)
                 field.setMinimum(lighting.MIN_SIZE)
-            self.slider(props,text,k,field)
-            if k=='width':
-                self.link=tool(props,'chain','Связать пропорции',lambda on:self.edit('linked',on),toggle=True)
+            self.slider(dimensions if k in ('width','height') else self.energy.rows,text,k,field)
+        self.link=compact(form,'chain','Связать пропорции',lambda on:self.edit('linked',on),toggle=True)
+        self.link.setFixedWidth(26)
         self.transform=QWidget()
+        self.transform.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
         center.addWidget(self.transform)
-        tr=QVBoxLayout(self.transform)
-        tr.setContentsMargins(6,3,6,3)
+        tr=self.tr=QHBoxLayout(self.transform)
+        tr.setContentsMargins(8,4,8,4)
+        tr.setSpacing(16)
         self.coords = {}
         for key, title in [('pos','Положение'), ('target','Цель')]:
-            r = row(tr)
-            label(r,title,'heading').setFixedWidth(94)
+            group=QWidget()
+            tr.addWidget(group,0,Qt.AlignLeft)
+            r=QHBoxLayout(group)
+            r.setContentsMargins(0,0,0,0)
+            r.setSpacing(4)
+            caption=label(r,title,'heading')
+            caption.setFixedWidth(82 if key=='pos' else 40)
+            if key=='target':self.target_caption=caption
             for i in range(3):
                 label(r,'XYZ'[i],'axis').setStyleSheet(f'color:{AXES[i]};font-weight:bold')
                 box = spin(-30001000,30001000,.05,lambda v,k=key,j=i:self.coordinate(k,j,v))
-                box.setMinimumWidth(60)
-                box.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+                box.setFixedWidth(96)
                 box.setAccessibleName(title+' '+'XYZ'[i])
                 r.addWidget(box,1)
                 self.coords[key,i] = box
-            b=button(r,'По клику',lambda _,k=key:self.arm(k))
+            b=compact(r,'target','Указать точку кликом в мире',lambda _,k=key:self.arm(k))
             if key=='target':self.targetpick=b
-        label(right, 'Атмосфера', 'section')
+        tr.addStretch()
+        label(environment, 'Атмосфера', 'section')
         for k,text,step in [('ambient','Фоновый свет',.05),('haze','Дымка',.005)]:
             v = spin(0,3,step,lambda value,key=k:self.edit(key,value,True))
-            self.slider(right,text,k,v)
-        colors=row(right)
-        self.fog = button(colors, 'Цвет дымки', lambda:self.tint('fog'))
-        self.sky = button(colors, 'Цвет неба', lambda:self.tint('sky'))
+            self.slider(environment,text,k,v)
+        colors=row(environment)
+        for title,key in [('Дымка','fog'),('Небо','sky')]:
+            col=QVBoxLayout()
+            col.setSpacing(2)
+            colors.addLayout(col)
+            label(col,title)
+            setattr(self,key,button(col,'',lambda _,k=key:self.tint(k),'hex'))
+        self.fog.setToolTip('Цвет дымки')
+        environment.addStretch()
         self.sky.setToolTip('Фон предпросмотра. В игре небо управляется Minecraft.')
-        label(right, 'Java 26.4   /   GLSL без запекания теней', 'minor')
         right.addStretch()
         footer=row(layout)
         self.status = label(footer, 'Готово')
         self.status.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
         footer.setStretch(0,1)
-        self.info=label(footer,'Откройте область мира')
+        for key,word in [('Shift','точно'),('Ctrl','шаг'),('WASD','полёт'),('Q/E','высота'),('H','ручки')]:
+            label(footer,key,'key')
+            label(footer,word+'  ')
+        label(footer,'GLSL · без запекания теней')
+        QShortcut('Ctrl+M',self,activated=self.region)
+        QShortcut('Ctrl+E',self,activated=self.export)
+        QShortcut('Ctrl+D',self,activated=self.duplicate)
+        QShortcut('Delete',self.list,activated=self.remove).setContext(Qt.WidgetShortcut)
         QShortcut('Ctrl+S', self, activated=self.save)
         QShortcut('Ctrl+O', self, activated=self.open)
         QShortcut('Escape', self, activated=self.cancel)
         QShortcut('Ctrl+Z', self, activated=self.undo)
         QShortcut('Ctrl+Y', self, activated=self.redo)
         for key,fn in [('G',lambda:self.mode('pos')),('T',lambda:self.mode('target')),('R',lambda:self.mode('rotate')),
-                       ('F',self.aim),('H',self.visibility.click),('B',lambda:self.mode('scale'))]:
+                       ('F',self.aim),('H',self.visibility.click),('B',lambda:self.mode('scale')),
+                       ('Home',self.reset),('M',self.snapbtn.click),('L',lit.click),('Delete',self.remove)]:
             shortcut=QShortcut(key,self.view,activated=fn)
             shortcut.setContext(Qt.WidgetShortcut)
         self.history_state()
+        body.splitterMoved.connect(self.coordinate_layout)
+        self.tabs.currentChanged.connect(self.tab_changed)
+        self.empty.hide()
+        self.env=env
         self.lightpanel.setEnabled(False)
         self.select(-1)
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
+        self.coordinate_layout()
         for i,b in enumerate(self.creators):
-            b.setText(' '+lighting.TYPES[i] if self.width()>=980 else '')
+            b.setText(' '+lighting.TYPES[i] if self.width()>=1120 else '')
+
+    def coordinate_layout(self,*args):
+        available=self.body.sizes()[0]
+        wide=available>=880
+        for field in self.coords.values():field.setFixedWidth(88 if wide and available<940 else 96)
+        self.target_caption.setFixedWidth(40 if wide else 82)
+        self.tr.setDirection(QHBoxLayout.LeftToRight if wide else QHBoxLayout.TopToBottom)
+        self.tr.setSpacing(16 if wide else 4)
+
+    def tab_changed(self,index):
+        self.tabs.setMinimumHeight(184 if index==2 else 154)
+
+    def default_value(self,key):
+        if key=='ambient':return .65
+        if key=='haze':return .028
+        return lighting.light(self.current()['kind'],[],[])[key]
 
     def slider(self,layout,text,key,field):
         self.rows[key]=QWidget()
         layout.addWidget(self.rows[key])
         r=QHBoxLayout(self.rows[key])
         r.setContentsMargins(0,0,0,0)
-        self.captions[key]=label(r,text,'field')
+        r.setSpacing(4)
+        self.captions[key]=Scrub(text,field,lambda:self.default_value(key),self)
+        r.addWidget(self.captions[key])
         self.captions[key].setFixedWidth(100)
-        slide=QSlider(Qt.Horizontal)
-        slide.setRange(0,1000)
+        slide=Track()
+        slide.setRange(0,10000)
         slide.setAccessibleName(text)
         field.setAccessibleName(text)
-        field.setFixedWidth(76)
+        field.setFixedWidth(82)
+        field.setFixedHeight(26)
         r.addWidget(slide,1)
         r.addWidget(field)
         self.values[key]=field
@@ -302,11 +438,14 @@ class Studio(QMainWindow):
         span=field.maximum()-low
         def sync(value):
             slide.blockSignals(True)
-            slide.setValue(round(1000*((value-low)/span)**.5))
+            slide.setValue(round(10000*((value-low)/span)**.5))
             slide.blockSignals(False)
         field.valueChanged.connect(sync)
-        slide.valueChanged.connect(lambda t:field.setValue(low+span*(t/1000)**2))
-        slide.sliderPressed.connect(lambda:self.record())
+        slide.valueChanged.connect(lambda t:field.setValue(low+span*(t/10000)**2))
+        slide.sliderReleased.connect(self.end_scrub)
+
+    def end_scrub(self):
+        self.scrubbing=False
 
     def snapshot(self):
         return ({k:deepcopy(self.p[k]) for k in ('lights','ambient','haze','fog','sky')},self.list.currentRow())
@@ -397,7 +536,10 @@ class Studio(QMainWindow):
 
     def closeEvent(self,e):
         if self.job or not self.confirm():e.ignore()
-        else:e.accept()
+        else:
+            self.settings.setValue('columns',self.body.saveState())
+            self.settings.setValue('panels',self.side.saveState())
+            e.accept()
 
     def region(self):
         if self.job:return
@@ -437,7 +579,8 @@ class Studio(QMainWindow):
         self.initial = self.p['camera'].copy()
         self.view.install(job.result,self.p)
         self.place = None
-        self.title.setText(Path(self.p['world']).name[:19])
+        self.title.setText(Path(self.p['world']).name)
+        self.title.setToolTip(self.title.text())
         _,_,objects,stats,issues = job.result
         self.info.setText(f"{stats['blocks']} блоков  ·  {stats['display']} Display")
         self.objects.clear()
@@ -446,6 +589,7 @@ class Studio(QMainWindow):
         self.detail.setText('Выберите объект в 3D')
         self.cut.setRange(1,self.p['bounds'][4]-self.p['bounds'][1]+1)
         self.cut.setValue(self.cut.maximum())
+        self.slice(self.cut.value())
         self.refresh(0)
         self.dirty = False
         if self.view.error or issues:self.notify(self.view.error or '; '.join(issues))
@@ -454,13 +598,43 @@ class Studio(QMainWindow):
     def refresh(self, index):
         self.list.blockSignals(True)
         self.list.clear()
-        self.list.addItems([l['name'] for l in self.p['lights']])
+        self.list.addItems(['']*len(self.p['lights']))
         for i,l in enumerate(self.p['lights']):
-            self.list.item(i).setIcon(icon(KINDS[l['kind']],l['color']))
-        self.count.setText(f'Свет: {self.list.count()} из {lighting.LIMIT}')
+            item=self.list.item(i)
+            item.setSizeHint(QSize(0,28))
+            widget=LightRow(self,i)
+            self.list.setItemWidget(item,widget)
+            widget.sync(l)
+        count=self.list.count()
+        self.list.setVisible(count>0)
+        self.empty.setVisible(count==0)
+        self.count.setText(f'Свет {count}/{lighting.LIMIT}')
+        for i,slot in enumerate(self.slots):
+            slot.setStyleSheet(f'background:{PRIMARY if i<count else FIELD};border:1px solid {SILVER}')
+        for i,b in enumerate(self.creators):
+            b.setEnabled(count<lighting.LIMIT)
+            b.setToolTip(f'Добавить: {lighting.TYPES[i]} · Alt+{i+1}' if b.isEnabled() else 'Лимит: 8 источников')
         self.list.setCurrentRow(min(index,self.list.count()-1))
         self.list.blockSignals(False)
         self.select(self.list.currentRow())
+
+    def toggle_light(self,index,key):
+        self.list.setCurrentRow(index)
+        self.edit(key,not self.current().get(key,True))
+        self.select(index)
+
+    def rename_row(self,index,name):
+        self.list.setCurrentRow(index)
+        self.name.setText(name)
+        self.rename()
+
+    def sync_row(self):
+        l=self.current()
+        self.list.itemWidget(self.list.currentItem()).sync(l)
+        self.heading.setText(l['name'])
+        self.heading.setToolTip(l['name'])
+        self.typeicon.setPixmap(icon(KINDS[l['kind']],l['color']).pixmap(32,32))
+        self.typename.setText(lighting.TYPES[l['kind']])
 
     def current(self):
         i = self.list.currentRow()
@@ -473,10 +647,14 @@ class Studio(QMainWindow):
         self.view.update()
         l = self.current()
         self.lightpanel.setEnabled(bool(l))
+        self.lightpanel.setVisible(bool(l))
+        self.deletebtn.setEnabled(bool(l))
+        self.copybtn.setEnabled(bool(l) and self.list.count()<lighting.LIMIT)
         self.transform.setEnabled(bool(l))
         directed=bool(l and l['kind'])
         area=bool(l and l['kind'] in lighting.AREA)
         self.scalebtn.setEnabled(area)
+        self.shape.setVisible(directed)
         self.link.setVisible(area)
         self.link.setChecked(area and l['linked'])
         self.rows['height'].setVisible(area)
@@ -499,7 +677,7 @@ class Studio(QMainWindow):
         if not self.p:return
         self.syncing = True
         if l:
-            self.heading.setText('Свойства   /   '+lighting.TYPES[l['kind']])
+            self.sync_row()
             self.name.setText(l['name'])
             self.enabled.setChecked(l['enabled'])
             for (key,i),v in self.coords.items():v.setValue(l[key][i]+self.p['bounds'][i])
@@ -507,7 +685,7 @@ class Studio(QMainWindow):
                 active=l['kind'] in ((1,2,3) if k=='width' else (1,2))
                 self.values[k].setEnabled(active)
                 self.sliders[k].setEnabled(active)
-            self.swatch(self.color,l['color'])
+            swatch(self.color,l['color'])
         else:
             self.name.clear()
             self.heading.setText('Добавьте источник на верхней панели')
@@ -515,13 +693,9 @@ class Studio(QMainWindow):
         for k,v in self.values.items():
             if k in self.p:v.setValue(self.p[k])
             elif l and k in l:v.setValue(l[k])
-        self.swatch(self.fog,self.p['fog'])
-        self.swatch(self.sky,self.p['sky'])
+        swatch(self.fog,self.p['fog'])
+        swatch(self.sky,self.p['sky'])
         self.syncing = False
-
-    def swatch(self,b,c):
-        text = '#15181d' if QColor(c).lightness()>128 else 'white'
-        b.setStyleSheet(f'background:{c};color:{text}')
 
     def changed(self):
         self.dirty = True
@@ -530,7 +704,9 @@ class Studio(QMainWindow):
     def edit(self,k,v,env=False):
         target = self.p if env else self.current()
         if self.syncing or not target:return
-        if k not in self.sliders or not self.sliders[k].isSliderDown():self.record()
+        if not self.scrubbing:self.record()
+        if k in self.sliders and (self.sliders[k].isSliderDown() or self.captions[k].start is not None):
+            self.scrubbing=True
         if k=='pos':
             target['target']=(np.subtract(target['target'],target['pos'])+v).tolist()
         if k in ('width','height') and target['kind'] in lighting.AREA:
@@ -538,7 +714,7 @@ class Studio(QMainWindow):
                                                v if k=='height' else target['height'],k))
             self.sync_coords()
         else:target[k] = v
-        if k=='color':self.list.currentItem().setIcon(icon(KINDS[target['kind']],v))
+        if k in ('name','color','enabled','visible'):self.sync_row()
         self.changed()
 
     def coordinate(self,k,i,v):
@@ -554,26 +730,27 @@ class Studio(QMainWindow):
     def rename(self):
         if self.current() and self.name.text().strip() and self.name.text()!=self.current()['name']:
             self.edit('name',self.name.text())
-            self.list.currentItem().setText(self.name.text())
+        if self.current():self.name.setText(self.current()['name'])
 
     def tint(self,k):
         env=k in ('fog','sky')
         target = self.p if env else self.current()
         if not target:return
-        c = QColorDialog.getColor(QColor(target[k]), self)
-        if c.isValid():
-            self.edit(k,c.name(),env)
+        picker=Picker(target[k],self)
+        if picker.exec() and picker.value!=target[k]:
+            self.edit(k,picker.value,env)
             self.select(self.list.currentRow())
+        picker.deleteLater()
 
     def arm(self,key):
         self.place = key
         self.view.placing=bool(key)
         self.view.setCursor(Qt.CrossCursor if key else Qt.ArrowCursor)
-        if not key and self.view.handles.mode=='rotate':
-            self.notify('Тяните кольцо X, Y или Z   ·   Ctrl — шаг 15°   ·   Shift — точно   ·   Esc — отмена   ·   G — перенос')
-            return
-        self.notify('Укажите точку в 3D   ·   Esc — отмена' if key else
-                    'Тяните стрелку или центр   ·   Shift — точно   ·   Ctrl — шаг ¼   ·   WASD + Q/E — полёт   ·   H — ручки')
+        hints={'rotate':'R   Вращение   ·   Тяните кольцо X, Y или Z   ·   Шаг 15°',
+               'scale':'B   Размер   ·   Сторона — одна ось, угол — обе   ·   Шаг ¼',
+               'target':'T   Направление   ·   Переместите цель луча',
+               'pos':'G   Перемещение   ·   Тяните стрелку, плоскость или центр   ·   Шаг ¼'}
+        self.notify('Укажите точку в 3D   ·   Esc — отмена' if key else hints[self.view.handles.mode])
 
     def pick(self,index,pos):
         if self.place and self.current():
@@ -639,6 +816,7 @@ class Studio(QMainWindow):
             self.view.update()
 
     def slice(self,v):
+        if self.p:self.cutlabel.setText(str(self.p['bounds'][1]+v-1))
         self.view.cut = v+.001
         self.view.update()
 
@@ -696,6 +874,8 @@ def app():
     fmt.setDepthBufferSize(24)
     QSurfaceFormat.setDefaultFormat(fmt)
     a = QApplication(sys.argv)
+    for font in (Path(__file__).resolve().parent/'fonts').glob('*.ttf'):
+        QFontDatabase.addApplicationFont(str(font))
     a.setStyle('Fusion')
     a.setStyleSheet(STYLE)
     return a
