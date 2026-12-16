@@ -88,6 +88,8 @@ class View(QOpenGLWidget):
         try:
             self.ctx=gl.create_context(require=330)
             self.program=self.ctx.program(vertex_shader=VS,fragment_shader=FS)
+            self.lights=None
+            self.program['lcLights'].value=1
             self.pending=True
             self.notice.emit(self.ctx.info['GL_RENDERER'])
         except Exception as exc:
@@ -150,9 +152,21 @@ class View(QOpenGLWidget):
         prog=self.program
         n,data=lighting.params(self.project)
         prog['lcCount'].value=n
-        for k,val in data.items():
-            if np.ndim(val)==1:prog[k].value=tuple(map(float,val))
-            else:prog[k].write(val.tobytes())
+        for k in ('lcSize','lcEnv','lcFog'):prog[k].value=tuple(map(float,data[k]))
+        limit=ctx.info['GL_MAX_TEXTURE_SIZE']
+        width=min(1024,limit,max(5,5*n))
+        height=max(1,(5*n+width-1)//width)
+        if height>limit:
+            self.notice.emit('Данные источников не помещаются в текстуру видеокарты')
+            return
+        if self.lights is None or self.lights.size!=(width,height):
+            if self.lights is not None:self.lights.release()
+            self.lights=ctx.texture((width,height),4,dtype='f4')
+            self.lights.filter=gl.NEAREST,gl.NEAREST
+        pixels=np.zeros((width*height,4),'f4')
+        pixels[:5*n]=lighting.records(data).reshape(-1,4)
+        self.lights.write(pixels.tobytes())
+        self.lights.use(1)
         prog['vp'].write(self.matrix().T.astype('f4').tobytes())
         prog['eye'].value=tuple(self.project['camera'][:3])
         prog['selected'].value=self.selected

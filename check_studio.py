@@ -19,7 +19,9 @@ from main import Studio,app
 
 def compile_shaders(view,p):
     view.makeCurrent()
-    for fragment in (viewport.FS,viewport.FS.replace(lighting.shader(),lighting.shader(p))):
+    exported=viewport.FS.replace(lighting.shader(),lighting.shader(p)).replace(
+        'lcShade(base,p,eye)',"lcShade(base,p,eye,ivec3("+','.join(map(str,p['bounds'][:3]))+'))')
+    for fragment in (viewport.FS,exported):
         program=QOpenGLShaderProgram()
         for kind,source in [(QOpenGLShader.Vertex,viewport.VS),(QOpenGLShader.Fragment,fragment)]:
             assert program.addShaderFromSourceCode(kind,source),program.log()
@@ -35,7 +37,7 @@ def loaded():
     assert s.current()['height']==.75
     assert s.current()['name']=='Проверка'
     assert s.current()['linked']
-    assert s.p['version']==2
+    assert s.p['version']==3
     with patch.object(QFileDialog,'getSaveFileName',return_value=(str(tmp/'scene.zip'),'')):
         s.export()
     with ZipFile(tmp/'scene.zip') as pack:
@@ -66,7 +68,7 @@ def np_close(old,new):
 
 def run():
     assert s.view.vao and not s.view.error
-    assert s.p['version']==2 and s.current()['legacy']
+    assert s.p['version']==3 and s.current()['legacy']
     for path in Path('fonts').glob('*.ttf'):
         f=QRawFont(str(path),16)
         assert all(f.supportsCharacter(c) for c in [1025,1105,*range(1040,1104)])
@@ -109,6 +111,17 @@ def run():
     picker.reject()
     s.tabs.setCurrentIndex(0)
     a.processEvents()
+    frame=s.view.grabFramebuffer()
+    s.bars.click()
+    assert not s.current()['bars'] and s.rows['bar_y'].isHidden()
+    assert frame!=s.view.grabFramebuffer()
+    s.undo()
+    assert s.current()['bars']
+    s.values['bar_count'].setValue(5)
+    assert s.current()['bar_count']==5
+    s.values['bar_y'].setValue(.35)
+    s.values['bar_height'].setValue(.21)
+    assert frame!=s.view.grabFramebuffer()
     r=s.list.itemWidget(s.list.item(0))
     QTest.mouseDClick(r,Qt.LeftButton)
     r.editor.setText('Проверка')
@@ -141,15 +154,18 @@ def run():
     assert s.current()['height']==.75
     s.link.click()
     for b in s.creators:b.click()
-    assert len(s.p['lights'])==8 and not any(b.isEnabled() for b in s.creators)
-    assert not s.copybtn.isEnabled()
-    for i in range(8):s.remove()
+    for i in range(4):s.copybtn.click()
+    assert len(s.p['lights'])==12 and all(b.isEnabled() for b in s.creators)
+    s.view.grabFramebuffer()
+    assert s.view.program['lcCount'].value==12
+    compile_shaders(s.view,s.p)
+    for i in range(12):s.remove()
     assert s.empty.isVisible() and not s.list.isVisible()
-    for i in range(12):s.undo()
+    for i in range(20):s.undo()
     s.pick_light(0)
     s.path=tmp/'scene.lumen'
     s.save()
-    assert json.loads(s.path.read_text('utf8'))['version']==2
+    assert json.loads(s.path.read_text('utf8'))['version']==3
     with patch.object(QFileDialog,'getOpenFileName',return_value=(str(s.path),'')):
         s.open()
     s.job.finished.connect(lambda:QTimer.singleShot(100,loaded))

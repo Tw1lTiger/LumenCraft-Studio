@@ -13,24 +13,29 @@ float lcEdge(vec2 xy,vec2 extent,float legacyAspect){
     vec2 uv=abs(xy)/extent;
     return max(uv.x,uv.y);
 }
-float lcWindow(vec3 v,vec3 axis,vec3 u,vec2 extent,float legacyAspect){
+float lcWindow(vec3 v,vec3 axis,vec3 u,vec2 extent,float legacyAspect,vec4 frame){
     vec2 xy=vec2(dot(u,v),dot(cross(u,axis),v));
     float t=dot(axis,v);
     float edge=lcEdge(xy,extent,legacyAspect);
-    float bars=smoothstep(.02,.11,min(abs(xy.x),abs(xy.y)));
+    float bars=1.;
+    if(frame.y>.5){
+        float pitch=2.*extent.y/(frame.y+1.);
+        float mid=(frame.y-1.)*.5;
+        float y=xy.y-frame.z;
+        float nearest=clamp(round(y/pitch+mid),0.,frame.y-1.)-mid;
+        bars=smoothstep(.02,.11,min(abs(xy.x),abs(y-nearest*pitch)*.13/frame.w));
+    }
     return smoothstep(-.18,.08,t)*(1.-smoothstep(.78,1.12,edge))*(.44+.56*bars);
 }
-vec3 lcShade(vec3 albedo,vec3 p,vec3 eye){
-    vec3 n=normalize(cross(dFdx(p),dFdy(p)));
-    if(any(lessThan(p,vec3(-.001)))||any(greaterThan(p,lcSize+.001)))return albedo;
+vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFog,int first,int last){
     vec3 ray=p-eye;
     float distanceToEye=max(length(ray),.0001);
     vec3 dir=ray/distanceToEye;
     vec3 result=albedo*lcEnv.x*vec3(1.,.9,.85);
     float jitter=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
     vec3 mist=vec3(0.);
-    for(int i=0;i<lcCount;i++){
-        vec4 a=lcA[i],b=lcB[i],c=lcC[i];
+    for(int i=first;i<last;i++){
+        vec4 a=lcRead(i,0),b=lcRead(i,1),c=lcRead(i,2),shape=lcRead(i,3),frame=lcRead(i,4);
         vec3 v=p-a.xyz;
         float d=max(length(v),.001);
         vec3 axis=normalize(b.xyz-a.xyz);
@@ -40,10 +45,10 @@ vec3 lcShade(vec3 albedo,vec3 p,vec3 eye){
         float diffuse=.28+.72*abs(dot(n,v/d));
         float focus=1.;
         float glow=0.;
-        float width=lcD[i].x;
-        vec2 extent=lcD[i].xw;
-        bool legacy=(int(lcEnv.z)&(1<<i))!=0;
-        vec3 right=lcRight(axis,lcD[i].z);
+        float width=shape.x;
+        vec2 extent=shape.xw;
+        bool legacy=frame.x>.5;
+        vec3 right=lcRight(axis,shape.z);
         vec3 up=cross(right,axis);
         float plane=dot(v,axis);
         vec2 xy=vec2(dot(v,right),dot(v,up));
@@ -57,7 +62,7 @@ vec3 lcShade(vec3 albedo,vec3 p,vec3 eye){
             focus=lcCone(v,axis,width)+.12*exp(-d*2.);
             glow=1.-smoothstep(.045,.103,d);
         }else if(a.w==2.){
-            focus=lcWindow(v,axis,right,extent,legacy?1.12:0.)+.28*exp(-.42*d);
+            focus=lcWindow(v,axis,right,extent,legacy?1.12:0.,frame)+.28*exp(-.42*d);
             diffuse=.34+.66*abs(dot(n,axis));
             glow=1.-smoothstep(.02,.17,abs(dot(v,axis)));
             glow*=1.-smoothstep(.74,1.07,legacy?d/width:edge);
@@ -75,18 +80,18 @@ vec3 lcShade(vec3 albedo,vec3 p,vec3 eye){
             mist+=power*.16*exp(-max(max(abs(uv.x),abs(uv.y)),abs(dot(nearRay,axis))/min(extent.x,extent.y)));
         }else if(a.w!=2.)mist+=power*.16*exp(-off/(a.w==3.?width:.14));
         float bound=radius+((a.w==2. && !legacy)?length(extent):0.);
-        if((a.w==1.||a.w==2.) && lcD[i].y>0. && off<bound){
+        if((a.w==1.||a.w==2.) && shape.y>0. && off<bound){
             float halfSpan=sqrt(max(0.,bound*bound-off*off));
             float start=max(0.,closest-halfSpan);
             float dt=(min(distanceToEye,closest+halfSpan)-start)/16.;
             float sum=0.;
             for(int j=0;j<16;j++){
                 vec3 samplePos=eye+dir*(start+(float(j)+jitter)*dt)-a.xyz;
-                float m=a.w==1.?lcCone(samplePos,axis,width):lcWindow(samplePos,axis,right,extent,legacy?1.12:0.);
+                float m=a.w==1.?lcCone(samplePos,axis,width):lcWindow(samplePos,axis,right,extent,legacy?1.12:0.,frame);
                 float depth=a.w==2. && !legacy?abs(dot(samplePos,axis)):length(samplePos);
                 sum+=m*(1.-smoothstep(0.,radius,depth));
             }
-            mist+=power*lcD[i].y*(1.-exp(-sum*dt))*.36;
+            mist+=power*shape.y*(1.-exp(-sum*dt))*.36;
         }
     }
     vec3 col=result+mist;

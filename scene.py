@@ -6,7 +6,7 @@ import io
 import json
 from pathlib import Path
 import re
-from zipfile import ZipFile
+from resources import Assets,asset
 
 import numpy as np
 from PIL import Image
@@ -82,7 +82,7 @@ class Models:
                 digest=hashlib.sha1(key[5:].encode('utf-16le')).hexdigest()
                 raw=(world.BASE/'meta/assets/skins'/digest[:2]/digest).read_bytes()
             else:
-                raw=self.jar.read('assets/minecraft/textures/'+key.removeprefix('minecraft:')+'.png')
+                raw=self.jar.read(asset('textures',key,'png'))
             im=Image.open(io.BytesIO(raw)).convert('RGBA')
             if im.height>im.width:im=im.crop((0,0,im.width,im.width))
             im=im.resize((64,64),Image.Resampling.NEAREST)
@@ -94,7 +94,8 @@ class Models:
         return self.tex[key]
 
     def read(self,path):
-        return json.loads(self.jar.read('assets/minecraft/'+path+'.json'))
+        folder,key=path.split('/',1)
+        return json.loads(self.jar.read(asset(folder,key,'json')))
 
     def variants(self,name,props):
         bs=self.read('blockstates/'+name)
@@ -211,7 +212,7 @@ class Models:
                          for side,p in CORNERS.items()])
 
 
-def load(folder,bounds,jar):
+def load(folder,bounds,jar,packs=()):
     world.player(folder)
     low=np.array(bounds[:3])
     high=np.array(bounds[3:])+1
@@ -230,7 +231,7 @@ def load(folder,bounds,jar):
         objects.append((name,((mn+mx)/2).tolist(),display))
         arrays.append(np.concatenate((f,np.full((*f.shape[:2],1),len(objects)-1)),axis=2).astype('f4'))
         stats['display' if display else 'blocks']+=1
-    with ZipFile(jar) as source:
+    with Assets(jar,packs) as source:
         models=Models(source)
         banners={}
         for p,key in world.blocks(folder,bounds,banners):

@@ -1,0 +1,110 @@
+"""Exercise ZIP round trips and the actual Java 26.4 shader pairs on the GPU."""
+from io import BytesIO
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+import moderngl
+from PIL import Image
+
+import lighting,locations,scene,world
+from resources import Assets
+
+
+def compile_pack(ctx,pack,jar):
+    def expand(source):
+        def replace(m):
+            return expand(client.read('assets/minecraft/shaders/include/'+m[1]).decode())
+        return re.sub(r'#include <minecraft:([^>]+)>',replace,source)
+
+    with ZipFile(jar) as client:
+        for kind in ('terrain','block','item','entity'):
+            prefix='assets/minecraft/shaders/core/'+kind
+            vs,fs=[expand(pack.read(prefix+ext).decode()) for ext in ('.vsh','.fsh')]
+            # Standalone OpenGL lacks Minecraft's Vulkan vertex index and pipeline
+            # stride defines. Dummy strides only for linking; never draw this mesh.
+            if kind=='terrain':
+                vs=vs.replace('vec3 unpackPosition(','''#define gl_VertexIndex gl_VertexID
+#define PER_FACE_INCREMENT 2
+#define PER_BAKED_FACE_INCREMENT 4
+#define PER_BAKED_FACE_VERTEX_INCREMENT 1
+#define packed lcPacked
+vec3 unpackPosition(''')
+            program=ctx.program(vertex_shader=vs,fragment_shader=fs)
+            program.release()
+
+
+def sample(ctx,p,camera):
+    program=ctx.program(vertex_shader='''#version 330
+        void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}''',
+        fragment_shader='#version 330\n'+lighting.shader(p)+'''
+        uniform ivec3 camera;
+        out vec4 frag;
+        void main(){
+            vec3 pos=vec3(gl_FragCoord.xy*.1,1.);
+            frag=vec4(lcShade(vec3(.1),pos,vec3(0.),camera),1.);
+        }''')
+    fbo=ctx.simple_framebuffer((4,4))
+    fbo.use()
+    program['camera'].value=camera
+    vao=ctx.vertex_array(program,[])
+    vao.render(vertices=3)
+    pixel=fbo.read()[:3]
+    vao.release()
+    fbo.release()
+    program.release()
+    return pixel
+
+
+def run(tmp):
+    jar=world.JARS[0]
+    ctx=moderngl.create_standalone_context(require=330)
+    p=lighting.project(world.SAMPLE,world.BOUNDS,True)
+    key='assets/minecraft/textures/block/stone.png'
+    for i,color in enumerate(('red','blue')):
+        path=tmp/f'pack{i}.zip'
+        buf=BytesIO()
+        Image.new('RGBA',(16,16),color).save(buf,format='PNG')
+        with ZipFile(path,'w') as z:
+            z.writestr('pack.mcmeta','{}')
+            z.writestr(key,buf.getvalue())
+            z.writestr('assets/minecraft/shaders/core/terrain.fsh','bad')
+            z.writestr('assets/minecraft/textures/../unsafe.png','bad')
+        p['packs'].append(str(path))
+    with Assets(jar,p['packs']) as source:
+        model=scene.Models(source)
+        assert tuple(model.layers[model.texture('block/stone')][0,0])==(0,0,255,255)
+    p['lights'][0].update(bars=False,bar_y=.45,bar_height=.23)
+    p['lights'][1]['enabled']=False
+    far=lighting.project(world.SAMPLE,[27000000,20,-12,27000006,25,-6])
+    far.update(ambient=0.,haze=0.)
+    far['lights']=[lighting.light(0,[.3,.3,2],[0,0,0],power=0.) for _ in range(40)]
+    far['lights'][-1].update(color='#ff0000',power=5.)
+    p['locations'].append(lighting.location(far))
+    output=tmp/'combined.zip'
+    lighting.export(p,jar,output)
+    with ZipFile(output) as pack:
+        assert pack.read(key)==buf.getvalue() and len(pack.namelist())==10
+        assert str(world.SAMPLE).encode() not in pack.read('pack.mcmeta')
+        compile_pack(ctx,pack,jar)
+    rows,has_assets=locations.read(output)
+    assert has_assets and rows==lighting.locations(p)
+    outside=sample(ctx,p,[0,0,0])
+    assert all(25<=c<=26 for c in outside)
+    assert sample(ctx,p,p['bounds'][:3])!=outside
+    rgb=sample(ctx,p,far['bounds'][:3])
+    assert rgb[0]>70 and rgb[1:]==bytes(2),rgb
+    lighting.activate(p,rows,1)
+    assert sample(ctx,p,far['bounds'][:3])==rgb
+    assert lighting.locations(p)==rows
+    p['lights']=[]
+    p['locations']=[]
+    lighting.export(p,jar,output)
+    with ZipFile(output) as pack:compile_pack(ctx,pack,jar)
+    assert ctx.error=='GL_NO_ERROR'
+    print('PASS: texture priority, shader isolation, combined ZIP, distant region, 40th light, empty scene, Java shader pairs')
+
+
+if __name__=='__main__':
+    with TemporaryDirectory() as directory:run(Path(directory))

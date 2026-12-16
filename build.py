@@ -38,7 +38,7 @@ def make_icon(path=ROOT / 'LumenCraft.ico'):
     return path
 
 
-def main():
+def main(dist='dist'):
     icon = make_icon()
     if not all((ROOT / name).exists() for name in DATA):
         raise SystemExit('Нет файлов ресурсов: ' + ', '.join(DATA))
@@ -48,10 +48,10 @@ def main():
                '--exclude-module', 'sqlite3', '--exclude-module', 'matplotlib']
     for name in DATA:
         command += ['--add-data', f'{name};.']
-    command += ['--add-data','fonts;fonts','main.py']
+    command += ['--distpath',str(dist),'--add-data','fonts;fonts','main.py']
     print(' '.join(command))
     subprocess.run(command, cwd=ROOT, check=True)
-    exe = ROOT / 'dist' / 'LumenCraft.exe'
+    exe = ROOT / dist / 'LumenCraft.exe'
     print(f'\nГотово: {exe}  ({exe.stat().st_size / 2**20:.1f} МБ)')
 
 

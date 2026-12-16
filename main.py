@@ -9,10 +9,10 @@ from PySide6.QtGui import QFontDatabase, QSurfaceFormat, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QListWidget, QLineEdit,
     QDoubleSpinBox, QFileDialog, QCheckBox, QMessageBox,
-    QScrollArea, QSplitter, QTabWidget, QSizePolicy)
-from skin import STYLE, icon, AXES, KINDS, FIELD, PRIMARY, SILVER
+    QScrollArea, QSplitter, QTabWidget, QSizePolicy,QDialog,QInputDialog)
+from skin import STYLE, icon, AXES, KINDS
 from controls import Number, Track, Scrub, Group, LightRow, Picker, swatch
-import lighting, scene, world
+import lighting, scene, world, locations
 from mapview import Region
 from viewport import View
 
@@ -22,7 +22,7 @@ ROOT = Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve
 class Loader(QThread):
     def run(self):
         try:
-            self.result = scene.load(Path(self.p['world']), self.p['bounds'], self.jar)
+            self.result = scene.load(Path(self.p['world']), self.p['bounds'], self.jar,self.p['packs'])
         except Exception as exc:
             self.result = exc
 
@@ -83,12 +83,117 @@ def compact(layout,key,title,callback,text='',toggle=False):
     return b
 
 
+class Assembly(QDialog):
+    def __init__(self,studio,project):
+        super().__init__(studio)
+        self.setWindowTitle('Локации и ресурс-паки')
+        self.resize(640,540)
+        self.p=deepcopy(project)
+        self.rows=lighting.locations(self.p)
+        self.packs=self.p['packs']
+        layout=QVBoxLayout(self)
+        label(layout,'Локации мира','section')
+        label(layout,'Выберите локацию для редактирования. В ZIP попадут все. При пересечении побеждает верхняя.')
+        self.areas=QListWidget()
+        layout.addWidget(self.areas,2)
+        r=row(layout)
+        button(r,'+ Область',self.new_area)
+        button(r,'+ Свет из ZIP',self.import_zip)
+        button(r,'Имя',self.rename)
+        self.order_buttons(r,self.areas,self.rows)
+        label(layout,'Ресурс-паки','section')
+        label(layout,'Текстуры и модели для всех локаций. Нижний пак заменяет совпадающие файлы.')
+        self.files=QListWidget()
+        layout.addWidget(self.files,1)
+        r=row(layout)
+        button(r,'+ Ресурс-пак ZIP',self.add_pack)
+        self.order_buttons(r,self.files,self.packs)
+        r=row(layout)
+        r.addStretch()
+        button(r,'Отмена',self.reject)
+        button(r,'Применить',self.apply,'gold').setDefault(True)
+        self.refresh(project['active'])
+
+    def order_buttons(self,r,widget,items):
+        r.addStretch()
+        for text,step in [('Выше',-1),('Ниже',1),('Удалить',0)]:
+            button(r,text,lambda _,s=step:self.change(widget,items,s))
+
+    def change(self,widget,items,step):
+        i=widget.currentRow()
+        if i<0 or not 0<=i+step<len(items):return
+        if step:
+            items[i],items[i+step]=items[i+step],items[i]
+        else:
+            if items is self.rows and len(items)==1:return
+            items.pop(i)
+        target=min(i+step,len(items)-1)
+        if widget is self.files:self.refresh(self.areas.currentRow(),target)
+        else:self.refresh(target)
+
+    def refresh(self,index,pack_index=None):
+        self.areas.clear()
+        for area in self.rows:
+            b=area['bounds']
+            self.areas.addItem(f"{area['title']}    •    {b[:3]} → {b[3:]}    •    Свет: {len(area['lights'])}")
+        self.areas.setCurrentRow(index)
+        self.files.clear()
+        self.files.addItems([('' if Path(f).is_file() else 'Нет файла: ')+f for f in self.packs])
+        self.files.setCurrentRow(len(self.packs)-1 if pack_index is None else pack_index)
+
+    def rename(self):
+        i=self.areas.currentRow()
+        name,ok=QInputDialog.getText(self,'Локация','Название',text=self.rows[i]['title'])
+        if ok and name.strip():
+            self.rows[i]['title']=name.strip()
+            self.refresh(i)
+
+    def insert(self,area):
+        for i,existing in enumerate(self.rows):
+            if area['bounds']==existing['bounds']:
+                if QMessageBox.question(self,'Совпадают границы','Заменить освещение «'+existing['title']+'»?')!=QMessageBox.Yes:
+                    return
+                self.rows[i]=area
+                self.refresh(i)
+                return
+        self.rows.append(area)
+        self.refresh(len(self.rows)-1)
+
+    def new_area(self):
+        folder=Path(self.p['world'])
+        dialog=Region(folder,self.rows[self.areas.currentRow()]['bounds'],self)
+        if dialog.exec():
+            if Path(dialog.folder)!=folder:
+                return QMessageBox.warning(self,'Локация','Выберите тот же мир.')
+            self.insert(lighting.location(lighting.project(folder,dialog.bounds())))
+
+    def import_zip(self):
+        for path in QFileDialog.getOpenFileNames(self,'Освещение LumenCraft','','ZIP (*.zip)')[0]:
+            try:
+                rows,assets=locations.read(path)
+                for area in rows:self.insert(area)
+                if assets and path not in self.packs and QMessageBox.question(
+                        self,'Ресурсы','Подключить также текстуры и модели из '+Path(path).name+'?')==QMessageBox.Yes:
+                    self.packs.append(path)
+                    self.refresh(self.areas.currentRow())
+            except Exception as exc:QMessageBox.warning(self,'Импорт '+Path(path).name,str(exc))
+
+    def add_pack(self):
+        for path in QFileDialog.getOpenFileNames(self,'Текстуры и модели','','ZIP (*.zip)')[0]:
+            if path not in self.packs:self.packs.append(path)
+        self.refresh(self.areas.currentRow())
+
+    def apply(self):
+        lighting.activate(self.p,self.rows,self.areas.currentRow())
+        self.accept()
+
+
 class Studio(QMainWindow):
     def __init__(self,settings=None):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.4 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   0.5 · Java 26.4')
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
         self.p = self.path = self.job = None
@@ -98,6 +203,7 @@ class Studio(QMainWindow):
         self.history,self.future=[],[]
         for title,actions in [
             ('Файл',[('Область мира…',self.region),('Открыть проект…',self.open),
+                     ('Локации и ресурс-паки…',self.assembly),
                      ('Сохранить',self.save),('Сохранить как…',lambda:self.save(True)),('Собрать ZIP…',self.export)]),
             ('Правка',[('Отменить изменение света',self.undo),('Повторить',self.redo),
                        ('Создать копию',self.duplicate),('Удалить источник',self.remove)]),
@@ -118,6 +224,9 @@ class Studio(QMainWindow):
         tool(bar,'world','Выбрать область мира  ·  Ctrl+M',self.region,' Мир')
         tool(bar,'open','Открыть проект  ·  Ctrl+O',self.open)
         tool(bar,'save','Сохранить  ·  Ctrl+S',self.save)
+        self.projectbtn=button(bar,'Локации и паки',self.assembly)
+        self.projectbtn.setFixedHeight(40)
+        self.projectbtn.setToolTip('Объединить освещение локаций, добавить текстуры и модели')
         divider(bar)
         self.back=tool(bar,'undo','Отменить правку света  ·  Ctrl+Z',self.undo)
         self.forward=tool(bar,'redo','Повторить  ·  Ctrl+Y',self.redo)
@@ -178,8 +287,6 @@ class Studio(QMainWindow):
         left.addWidget(self.empty,1)
         r = row(left)
         self.count=label(r,'Свет')
-        self.slots=[label(r,'') for _ in range(lighting.LIMIT)]
-        for slot in self.slots:slot.setFixedSize(10,14)
         r.addStretch()
         self.copybtn=compact(r,'copy','Создать копию · Ctrl+D',self.duplicate,' Копия')
         self.deletebtn=compact(r,'delete','Удалить источник · Del',self.remove)
@@ -311,14 +418,24 @@ class Studio(QMainWindow):
         dimensions=QVBoxLayout()
         dimensions.setSpacing(4)
         form.addLayout(dimensions,1)
+        self.bars=QCheckBox('Оконный переплёт')
+        self.bars.clicked.connect(lambda on:self.edit('bars',on))
+        self.shape.rows.addWidget(self.bars)
         for k, text, lo, hi, step in [('power','Мощность',0,25,.1),('radius','Дальность',.01,128,.1),
+                                      ('bar_count','Полосы',1,32,1),('bar_y','Высота полос',-32,32,.025),
+                                      ('bar_height','Толщина',.001,64,.01),
                                       ('width','Ширина',.001,32,.025),('height','Высота',.0005,32,.025),
                                       ('volume','Яркость луча',0,5,.05)]:
             field = spin(lo, hi, step, lambda v,key=k:self.edit(key,v))
+            if k=='bar_count':field.setDecimals(0)
             if k in ('width','height'):
                 field.setDecimals(4)
                 field.setMinimum(lighting.MIN_SIZE)
-            self.slider(dimensions if k in ('width','height') else self.energy.rows,text,k,field)
+            parent=self.shape.rows if k.startswith('bar_') else dimensions if k in ('width','height') else self.energy.rows
+            self.slider(parent,text,k,field)
+        self.rows['bar_count'].setToolTip('Количество горизонтальных полос переплёта')
+        self.rows['bar_y'].setToolTip('Смещение горизонтальных полос от центра окна в блоках')
+        self.rows['bar_height'].setToolTip('Толщина горизонтальной полосы в блоках')
         self.link=compact(form,'chain','Связать пропорции',lambda on:self.edit('linked',on),toggle=True)
         self.link.setFixedWidth(26)
         self.transform=QWidget()
@@ -396,7 +513,7 @@ class Studio(QMainWindow):
         super().resizeEvent(event)
         self.coordinate_layout()
         for i,b in enumerate(self.creators):
-            b.setText(' '+lighting.TYPES[i] if self.width()>=1120 else '')
+            b.setText(' '+lighting.TYPES[i] if self.width()>=1240 else '')
 
     def coordinate_layout(self,*args):
         available=self.body.sizes()[0]
@@ -438,10 +555,15 @@ class Studio(QMainWindow):
         span=field.maximum()-low
         def sync(value):
             slide.blockSignals(True)
-            slide.setValue(round(10000*((value-low)/span)**.5))
+            if key=='bar_y':
+                slide.setValue(5000+round(5000*np.sign(value)*(abs(value)/32)**.5))
+            else:slide.setValue(round(10000*((value-low)/span)**.5))
             slide.blockSignals(False)
         field.valueChanged.connect(sync)
-        slide.valueChanged.connect(lambda t:field.setValue(low+span*(t/10000)**2))
+        sync(field.value())
+        if key=='bar_y':
+            slide.valueChanged.connect(lambda t:field.setValue(32*(t-5000)*abs(t-5000)/5000**2))
+        else:slide.valueChanged.connect(lambda t:field.setValue(low+span*(t/10000)**2))
         slide.sliderReleased.connect(self.end_scrub)
 
     def end_scrub(self):
@@ -557,10 +679,17 @@ class Studio(QMainWindow):
             b = dialog.bounds()
             self.load(lighting.project(dialog.folder,b,dialog.folder==world.SAMPLE and b==world.BOUNDS))
 
-    def load(self,p,path=None):
+    def assembly(self):
+        if self.job or not self.p:return
+        dialog=Assembly(self,self.p)
+        if dialog.exec() and dialog.p!=self.p:
+            self.load(dialog.p,self.path,True)
+
+    def load(self,p,path=None,modified=False):
         if self.job:return
         lighting.migrate(p)
         self.job = Loader(self)
+        self.job.modified=modified
         self.job.p,self.job.path,self.job.jar = p,path,self.jar
         self.centralWidget().setEnabled(False)
         self.notify('Чтение мира и подготовка моделей…')
@@ -579,7 +708,8 @@ class Studio(QMainWindow):
         self.initial = self.p['camera'].copy()
         self.view.install(job.result,self.p)
         self.place = None
-        self.title.setText(Path(self.p['world']).name)
+        self.title.setText(Path(self.p['world']).name+'  /  '+self.p['title'])
+        self.projectbtn.setText(f"Локации: {1+len(self.p['locations'])} · Паки: {len(self.p['packs'])}")
         self.title.setToolTip(self.title.text())
         _,_,objects,stats,issues = job.result
         self.info.setText(f"{stats['blocks']} блоков  ·  {stats['display']} Display")
@@ -591,7 +721,7 @@ class Studio(QMainWindow):
         self.cut.setValue(self.cut.maximum())
         self.slice(self.cut.value())
         self.refresh(0)
-        self.dirty = False
+        self.dirty = job.modified
         if self.view.error or issues:self.notify(self.view.error or '; '.join(issues))
         self.view.setFocus()
 
@@ -608,12 +738,7 @@ class Studio(QMainWindow):
         count=self.list.count()
         self.list.setVisible(count>0)
         self.empty.setVisible(count==0)
-        self.count.setText(f'Свет {count}/{lighting.LIMIT}')
-        for i,slot in enumerate(self.slots):
-            slot.setStyleSheet(f'background:{PRIMARY if i<count else FIELD};border:1px solid {SILVER}')
-        for i,b in enumerate(self.creators):
-            b.setEnabled(count<lighting.LIMIT)
-            b.setToolTip(f'Добавить: {lighting.TYPES[i]} · Alt+{i+1}' if b.isEnabled() else 'Лимит: 8 источников')
+        self.count.setText(f'Источников: {count}')
         self.list.setCurrentRow(min(index,self.list.count()-1))
         self.list.blockSignals(False)
         self.select(self.list.currentRow())
@@ -649,12 +774,16 @@ class Studio(QMainWindow):
         self.lightpanel.setEnabled(bool(l))
         self.lightpanel.setVisible(bool(l))
         self.deletebtn.setEnabled(bool(l))
-        self.copybtn.setEnabled(bool(l) and self.list.count()<lighting.LIMIT)
+        self.copybtn.setEnabled(bool(l))
         self.transform.setEnabled(bool(l))
         directed=bool(l and l['kind'])
         area=bool(l and l['kind'] in lighting.AREA)
         self.scalebtn.setEnabled(area)
         self.shape.setVisible(directed)
+        window=bool(l and l['kind']==2)
+        self.bars.setVisible(window)
+        self.bars.setChecked(window and l['bars'])
+        self.show_bars(window and l['bars'])
         self.link.setVisible(area)
         self.link.setChecked(area and l['linked'])
         self.rows['height'].setVisible(area)
@@ -697,6 +826,9 @@ class Studio(QMainWindow):
         swatch(self.sky,self.p['sky'])
         self.syncing = False
 
+    def show_bars(self,on):
+        for k in ('bar_count','bar_y','bar_height'):self.rows[k].setVisible(on)
+
     def changed(self):
         self.dirty = True
         self.view.update()
@@ -714,6 +846,7 @@ class Studio(QMainWindow):
                                                v if k=='height' else target['height'],k))
             self.sync_coords()
         else:target[k] = v
+        if k=='bars':self.show_bars(v)
         if k in ('name','color','enabled','visible'):self.sync_row()
         self.changed()
 
@@ -779,7 +912,6 @@ class Studio(QMainWindow):
     def add(self,kind,copy=None):
         if not self.p:return
         lights = self.p['lights']
-        if len(lights)>=lighting.LIMIT:return self.notify('В этом профиле доступно 8 источников')
         eye,f,*_ = self.view.basis()
         self.record()
         lights.append(copy or lighting.light(kind,eye+f,eye+f*3))
@@ -833,13 +965,12 @@ class Studio(QMainWindow):
         if not name or not self.confirm():return
         try:
             p = json.loads(Path(name).read_text('utf8'))
-            if (p['version'] not in (1,2) or len(p['bounds'])!=6 or not all(type(i)==int and abs(i)<=30000000 for i in p['bounds'])
-                    or len(p['camera'])!=5 or not np.isfinite(p['camera']).all()
-                    or any(not isinstance(l['name'],str) or type(l['kind'])!=int or
-                           len(l['pos'])!=3 or len(l['target'])!=3 for l in p['lights'])):
-                raise ValueError('Неверный формат проекта')
-            lighting.params(lighting.migrate(p))
-            self.load(p,Path(name))
+            lighting.migrate(p)
+            if p['packs']:
+                dialog=Assembly(self,p)
+                if not dialog.exec():return
+                self.load(dialog.p,Path(name),dialog.p!=p)
+            else:self.load(p,Path(name))
         except Exception as exc:self.error(exc)
 
     def save(self,as_new=False):
