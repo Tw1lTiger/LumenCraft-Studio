@@ -1,0 +1,16 @@
+# Сборка и локальные артефакты
+build/
+dist/
+*.spec
+__pycache__/
+*.py[cod]
+
+# Проекты и экспортированные паки
+*.lumen
+*.zip
+
+# Промежуточные кадры разработки
+*-sample.png
+studio.png
+computer.png
+map.png

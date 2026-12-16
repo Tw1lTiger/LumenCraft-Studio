@@ -1,0 +1,294 @@
+"""Viewport handles in logical pixels. The drag plane is frozen on mouse-down."""
+import math
+import numpy as np
+from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import QWidget
+from skin import AXES, ACCENT, COAL, INK, KINDS, icon
+from scene import rotation
+
+ANGLES=np.linspace(0,2*math.pi,121)
+CIRCLE=np.array([np.cos(ANGLES),np.sin(ANGLES)])
+
+
+def reference(axis):
+    up=[0,0,1] if abs(axis[1])>.98 else [0,1,0]
+    right=np.cross(axis,up)
+    return right/np.linalg.norm(right)
+
+
+class Handles(QWidget):
+    def __init__(self,view):
+        super().__init__(view)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        self.view=view
+        self.index=-1
+        self.mode='pos'
+        self.hover=self.drag=None
+        self.snap=False
+
+    def layout_points(self):
+        v=self.view
+        if not v.project or self.isHidden():return {},{},None
+        vp=v.matrix()
+        size=np.array([v.width(),v.height()])*.5
+        def project(p):
+            q=vp@np.array([*p,1.])
+            if q[3]<=.02:return None
+            return size+q[:2]/q[3]*size*[1,-1]
+        marks={}
+        for i,l in enumerate(v.project['lights']):
+            pos=project(l['pos'])
+            if pos is not None:marks[i]=pos
+        if self.index<0 or self.index>=len(v.project['lights']):return marks,{},None
+        light=v.project['lights'][self.index]
+        target=project(light['target']) if light['kind'] else None
+        if self.mode=='rotate':return marks,{},target
+        pivot=target if self.mode=='target' else marks.get(self.index)
+        arrows={}
+        if pivot is not None:
+            eye,f,r,u=v.basis()
+            rel=np.subtract(light[self.mode],eye)
+            depth=rel@f
+            # Derivative of perspective division at the selected point.
+            for i in range(3):
+                direction=np.array([r[i]-(rel@r)*f[i]/depth,-u[i]+(rel@u)*f[i]/depth])
+                length=np.linalg.norm(direction)
+                if length<.045:continue
+                delta=direction/length*np.clip(88*length,49,94)
+                # A foreshortened pair can otherwise have identical hit regions.
+                def fit(vec):
+                    # Keep the axis label on-screen in a narrow viewport.
+                    n=vec/np.linalg.norm(vec)
+                    room=np.where(n>0,2*size-pivot,pivot)
+                    available=np.min(room/np.maximum(np.abs(n),1e-6))-23
+                    return n*np.clip(available,33,np.linalg.norm(vec))
+                def score(vec):
+                    tip=pivot+vec
+                    clipped=np.any(tip<20) or np.any(tip>size*2-20)
+                    crowd=max((vec@prev/(np.linalg.norm(vec)*np.linalg.norm(prev))
+                               for prev in arrows.values()),default=-1)
+                    return 2*int(clipped)+int(crowd>.88)
+                arrows[i]=min((fit(delta),fit(-delta)),key=score)
+        return marks,arrows,target
+
+    def rings(self):
+        _,front,right,up=self.view.basis()
+        projection=np.array([right,-up])
+        for axis in range(3):
+            m=projection[:,[(axis+1)%3,(axis+2)%3]]
+            # Widen edge-on rings just enough for a stable mouse angle.
+            u,s,v=np.linalg.svd(m)
+            s[1]=max(.18,s[1])
+            yield axis,(u*s)@v*(74+axis*6)
+
+    @staticmethod
+    def planes(pivot,arrows):
+        """A two-axis pad is usable only when its projected axes are distinct."""
+        for normal in range(3):
+            a,b=(normal+1)%3,(normal+2)%3
+            if a not in arrows or b not in arrows:continue
+            u,v=arrows[a],arrows[b]
+            u,v=u/np.linalg.norm(u),v/np.linalg.norm(v)
+            if abs(u@v)>.68:continue
+            center=pivot+24*(u+v)
+            yield normal,center
+
+    def hit(self,mouse):
+        marks,arrows,target=self.layout_points()
+        if self.drag:return self.drag['handle']
+        origin=marks.get(self.index)
+        if self.mode=='rotate' and origin is not None:
+            distance,axis=min((np.linalg.norm((m@CIRCLE).T+origin-mouse,axis=1).min(),i)
+                              for i,m in self.rings())
+            if distance<8:return (self.index,'rotate',axis)
+        pivot=origin if self.mode=='pos' else target
+        if self.mode!='rotate' and pivot is not None and np.linalg.norm(mouse-pivot)<14:
+            return (self.index,self.mode,None)
+        if target is not None and np.linalg.norm(mouse-target)<11:return (self.index,'target',None)
+        if pivot is not None:
+            for normal,c in self.planes(pivot,arrows):
+                if np.max(np.abs(mouse-c))<=8:return (self.index,self.mode,normal+3)
+            for i,d in arrows.items():
+                rel=mouse-pivot
+                closest=np.clip(rel@d/(d@d),.16,1+12/np.linalg.norm(d))*d
+                if np.linalg.norm(rel-closest)<9:return (self.index,self.mode,i)
+        for i,p in marks.items():
+            if np.linalg.norm(mouse-p)<14:return (i,'pos',None)
+
+    def begin(self,mouse,handle):
+        index,key,axis=handle
+        v=self.view
+        l=v.project['lights'][index]
+        eye,f,r,u=v.basis()
+        base=np.array(l['pos' if key=='rotate' else key],float)
+        depth=(base-eye)@f
+        scale=2*math.tan(math.radians(35))/v.height()
+        self.drag=dict(handle=handle,start=mouse,depth=depth,
+                       ray=(base-eye)/depth,front=f,right=r,up=u,scale=scale,
+                        pos=np.array(l['pos'],float),target=np.array(l['target'],float))
+        if key=='rotate':
+            center=self.layout_points()[0][index]
+            inverse=np.linalg.inv(dict(self.rings())[axis])
+            x,y=inverse@(mouse-center)
+            self.drag.update(center=center,inverse=inverse,angle=0.,shown=0.,
+                             previous=math.atan2(y,x),roll=l.get('roll',0.))
+        self.hover=handle
+        v.setCursor(Qt.ClosedHandCursor)
+        self.update()
+
+    def move(self,mouse,mods):
+        d=self.drag
+        index,key,axis=d['handle']
+        if key=='rotate':
+            self.turn(mouse,mods)
+            return
+        dx,dy=(mouse-d['start'])*d['scale']
+        if mods & Qt.ShiftModifier:dx,dy=dx*.1,dy*.1
+        offset=d['right']*dx-d['up']*dy
+        if axis is None:
+            shift=d['depth']*offset
+        elif axis>=3:
+            # Intersect the cursor ray with the plane through the grab point.
+            normal=axis-3
+            ray=d['ray']+offset
+            if abs(ray[normal])<1e-4:return
+            shift=d['depth']*(offset-ray*offset[normal]/ray[normal])
+            shift[normal]=0
+        else:
+            # Solve for the point on the world axis nearest the mouse ray.
+            ray=d['ray']+offset
+            a=np.eye(3)[axis]
+            projected=a-ray*(a@ray)/(ray@ray)
+            denominator=projected@projected
+            if denominator<1e-5:return
+            shift=a*(d['depth']*(offset@projected)/denominator)
+        if self.snap or mods & Qt.ControlModifier:
+            shift=np.round(shift*4)/4
+        if shift@d['front']+d['depth']<.05:return
+        l=self.view.project['lights'][index]
+        l[key]=(d[key]+shift).tolist()
+        if key=='pos':l['target']=(d['target']+shift).tolist()
+        self.view.transformed.emit()
+        self.view.update()
+
+    def turn(self,mouse,mods):
+        d=self.drag
+        index,_,axis=d['handle']
+        x,y=d['inverse']@(mouse-d['center'])
+        if math.hypot(x,y)<.1:return
+        a=math.atan2(y,x)
+        step=math.remainder(a-d['previous'],math.tau)
+        d['previous']=a
+        d['angle']+=math.degrees(step)*(.1 if mods & Qt.ShiftModifier else 1)
+        degrees=d['angle']
+        if self.snap or mods & Qt.ControlModifier:degrees=round(degrees/15)*15
+        d['shown']=degrees
+        light=self.view.project['lights'][index]
+        delta=d['target']-d['pos']
+        if np.linalg.norm(delta)<.0001:delta=np.array([0.,-1.,0.])
+        rot=rotation(axis,degrees)
+        light['target']=(d['pos']+rot@delta).tolist()
+        if light['kind'] in (2,3):
+            # Rotate the rectangle as well as its normal, including pure roll.
+            n=delta/np.linalg.norm(delta)
+            r=reference(n)
+            rotated=rot@(r*math.cos(d['roll'])+np.cross(n,r)*math.sin(d['roll']))
+            n=rot@n
+            r=reference(n)
+            light['roll']=math.atan2(rotated@np.cross(n,r),rotated@r)
+        if degrees==0:
+            light['target']=d['target'].tolist()
+            light['roll']=d['roll']
+        self.view.transformed.emit()
+        self.view.update()
+
+    def finish(self,cancel=False):
+        if not self.drag:return
+        d,self.drag=self.drag,None
+        l=self.view.project['lights'][d['handle'][0]]
+        before={k:d[k].tolist() for k in ('pos','target')}
+        if 'roll' in d:before['roll']=d['roll']
+        if cancel:l.update(before)
+        self.hover=None
+        self.view.unsetCursor()
+        if any(l.get(k,0.)!=before[k] for k in before):
+            self.view.committed.emit(before)
+        self.view.transformed.emit()
+        self.view.update()
+
+    def paintEvent(self,event):
+        if not self.view.project:return
+        marks,arrows,target=self.layout_points()
+        origin=marks.get(self.index)
+        pivot=origin if self.mode=='pos' else target
+        q=QPainter(self)
+        q.setRenderHint(QPainter.Antialiasing)
+        font=q.font()
+        font.setBold(True)
+        q.setFont(font)
+        def box(p,h=10):return QRectF(p[0]-h,p[1]-h,h*2,h*2)
+        def line(a,b,col,width=2):
+            q.setPen(QPen(QColor(col),width))
+            q.drawLine(QPointF(*a),QPointF(*b))
+        if target is not None and origin is not None:
+            for width,col in [(2,COAL),(1,ACCENT)]:
+                q.setPen(QPen(QColor(col),width,Qt.DashLine))
+                q.drawLine(QPointF(*origin),QPointF(*target))
+            q.setBrush(QColor(COAL))
+            q.setPen(QPen(QColor(ACCENT),2))
+            q.drawEllipse(box(target,8))
+            q.drawEllipse(box(target,3))
+        for i,p in marks.items():
+            if not self.rect().adjusted(-16,-16,16,16).contains(QPointF(*p).toPoint()):continue
+            l=self.view.project['lights'][i]
+            q.setOpacity(1. if l['enabled'] or i==self.index else .55)
+            q.setBrush(QColor(COAL))
+            q.setPen(QPen(QColor(INK if self.hover and self.hover[0]==i else l['color']),2 if i==self.index else 1))
+            q.drawRect(box(p,13))
+            icon(KINDS[l['kind']],l['color']).paint(q,box(p,10).toRect())
+        q.setOpacity(1.)
+        if self.mode=='rotate' and origin is not None:
+            for axis,m in self.rings():
+                color=ACCENT if self.hover==(self.index,'rotate',axis) else AXES[axis]
+                points=(m@CIRCLE).T+origin
+                poly=QPolygonF([QPointF(*point) for point in points])
+                for width,c in ((5,COAL),(2.5,color)):
+                    q.setPen(QPen(QColor(c),width))
+                    q.drawPolyline(poly)
+                rect=box(points[12+axis*38],9)
+                q.fillRect(rect,QColor(COAL))
+                q.setPen(QColor(color))
+                q.drawText(rect,Qt.AlignCenter,'XYZ'[axis])
+        elif pivot is not None:
+            for normal,c in self.planes(pivot,arrows):
+                col=ACCENT if self.hover==(self.index,self.mode,normal+3) else AXES[normal]
+                q.fillRect(box(c,8),QColor(COAL))
+                q.fillRect(box(c,6),QColor(col))
+                q.fillRect(box(c,4),QColor(COAL))
+            for i,d in arrows.items():
+                col=ACCENT if self.hover==(self.index,self.mode,i) else AXES[i]
+                n=d/np.linalg.norm(d)
+                perp=np.array([-n[1],n[0]])
+                tip=pivot+d
+                for w,c in ((6,COAL),(3,col)):line(pivot+n*14,tip-n*6,c,w)
+                q.setPen(QPen(QColor(COAL),1.4))
+                q.setBrush(QColor(col))
+                q.drawPolygon(QPolygonF([QPointF(*a) for a in [tip,tip-n*15+perp*7,tip-n*15-perp*7]]))
+                rect=box(tip+n*12,9)
+                q.fillRect(rect,QColor(COAL))
+                q.setPen(QColor(col))
+                q.drawText(rect,Qt.AlignCenter,'XYZ'[i])
+        if self.drag:
+            idx,key,axis=self.drag['handle']
+            if key=='rotate':
+                text=f"{'XYZ'[axis]}   {self.drag['shown']:+.1f}°"
+            else:
+                delta=np.subtract(self.view.project['lights'][idx][key],self.drag[key])
+                text='    '.join(f'{k} {x:+.3f}' for k,x in zip('XYZ',delta))
+            rect=QRectF(12,self.height()-42,q.fontMetrics().horizontalAdvance(text)+24,30)
+            q.fillRect(rect,QColor(COAL))
+            q.setPen(QColor(INK))
+            q.drawText(rect,Qt.AlignCenter,text)
+        q.end()

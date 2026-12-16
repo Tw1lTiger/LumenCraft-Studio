@@ -1,0 +1,146 @@
+"""Interactive Qt smoke test using a read-only import of the room."""
+import json
+import tempfile
+from pathlib import Path
+from zipfile import ZipFile
+
+import numpy as np
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtTest import QTest
+
+from main import Studio, app, Region
+import lighting, world, scene
+
+
+def point(p):
+    return QPoint(*np.rint(p).astype(int).tolist())
+
+
+def run():
+    v=s.view
+    h=v.handles
+    assert v.vao and not v.error
+    for width,height in [(1024,640),(1280,720),(1440,900)]:
+        s.resize(width,height)
+        a.processEvents()
+        assert s.width()==width and v.width()>450
+        if width==1440:s.grab().save('editor.png')
+        else:s.grab().save(str(Path(tempfile.gettempdir())/f'lumen-{width}.png'))
+    def drag(p,d,mods=Qt.NoModifier,cancel=False):
+        QTest.mousePress(v,Qt.LeftButton,mods,point(p))
+        assert h.drag
+        QTest.mouseMove(v,point(p+d),15)
+        if cancel:QTest.keyClick(v,Qt.Key_Escape)
+        QTest.mouseRelease(v,Qt.LeftButton,mods,point(p+d))
+        assert not h.drag
+    def coords():
+        l=s.current()
+        return np.array([l['pos'],l['target']])
+    base=coords()
+    for i in range(3):
+        marks,arrows,target=h.layout_points()
+        d=arrows[i]
+        drag(marks[0]+d*.77,d*.4)
+        diff=coords()-base
+        assert np.abs(diff[0,i])>.001 and np.count_nonzero(diff[0])==1,(i,diff)
+        assert np.allclose(diff[0],diff[1])
+        assert len(s.history)==1
+        s.undo()
+        assert np.allclose(coords(),base)
+        s.redo()
+        assert np.allclose(coords(),base+diff)
+        s.undo()
+    marks,_,target=h.layout_points()
+    normal,pad=next(h.planes(marks[0],h.layout_points()[1]))
+    drag(pad,[22,18])
+    diff=coords()-base
+    assert diff[0,normal]==0 and np.count_nonzero(diff[0])==2
+    s.undo()
+    drag(marks[0],[40,10],cancel=True)
+    assert np.allclose(coords(),base)
+    s.snapbtn.click()
+    drag(marks[0],[55,25])
+    shifts=(coords()-base)*4
+    assert np.abs(shifts).max()>=1 and np.allclose(shifts,np.round(shifts))
+    s.undo()
+    s.snapbtn.click()
+    drag(target,[33,20])
+    assert np.allclose(coords()[0],base[0]) and not np.allclose(coords()[1],base[1])
+    with tempfile.TemporaryDirectory() as tmp:
+        s.path=Path(tmp)/'scene.lumen'
+        s.save()
+        p=json.loads(s.path.read_text('utf8'))
+        assert p['lights'][0]['target']==s.current()['target']
+        dest=Path(tmp)/'pack.zip'
+        lighting.export(p,s.jar,dest)
+        with ZipFile(dest) as z:
+            assert lighting.shader(p).encode() in z.read('assets/minecraft/shaders/core/terrain.fsh')
+    QTest.mouseClick(v,Qt.LeftButton,Qt.NoModifier,point(marks[2]))
+    assert s.list.currentRow()==2
+    QTest.keyClick(v,Qt.Key_T)
+    assert h.mode=='target'
+    s.pick_light(0)
+    s.aim()
+    QTest.keyClick(v,Qt.Key_R)
+    assert h.mode=='rotate'
+    a.processEvents()
+    s.grab().save('rotate.png')
+    base=coords()
+    target=h.layout_points()[2]
+    assert h.hit(target)==(0,'target',None)
+    s.snapbtn.click()
+    for axis,m in h.rings():
+        center=h.layout_points()[0][0]
+        for t in np.arange(0,6,.1):
+            start=center+m@[np.cos(t),np.sin(t)]
+            if h.hit(np.round(start))==(0,'rotate',axis):break
+        end=center+m@[np.cos(t+.55),np.sin(t+.55)]
+        drag(start,end-start)
+        assert np.allclose(coords()[0],base[0])
+        assert np.allclose(coords()[1]-base[0],scene.rotation(axis,30)@(base[1]-base[0]),atol=.0001)
+        assert np.isfinite(lighting.params(s.p)[1]['lcD']).all()
+        s.undo()
+        assert np.allclose(coords(),base)
+    s.snapbtn.click()
+    QTest.keyClick(v,Qt.Key_G)
+    assert h.mode=='pos'
+    s.duplicate()
+    assert s.list.count()==5
+    s.remove()
+    assert s.list.count()==4
+    for b in s.creators:
+        b.click()
+        assert s.list.count()==5
+        s.remove()
+    assert v.ctx.error=='GL_NO_ERROR'
+    dlg=Region(world.SAMPLE,world.BOUNDS,s)
+    dlg.show()
+    a.processEvents()
+    m=dlg.map
+    pos=QPoint(154,207)
+    anchor=m.cell(pos)
+    m.zoom(-2,154,207)
+    assert m.cell(pos)==anchor
+    QTest.mousePress(m,Qt.RightButton,Qt.NoModifier,pos)
+    QTest.mouseMove(m,pos+QPoint(230,170))
+    QTest.mouseRelease(m,Qt.RightButton,Qt.NoModifier,pos+QPoint(230,170))
+    assert dlg.bounds()==world.BOUNDS and m.cell(pos)[0]<world.BOUNDS[0]-48
+    m.zoom(2,154,207)
+    QTest.mousePress(m,Qt.LeftButton,Qt.NoModifier,pos)
+    QTest.mouseMove(m,pos+QPoint(35,50))
+    QTest.mouseRelease(m,Qt.LeftButton,Qt.NoModifier,pos+QPoint(35,50))
+    assert dlg.bounds()[::2][:2]==list(m.cell(pos))
+    assert dlg.bounds()[3]-dlg.bounds()[0]==7
+    dlg.close()
+    print('PASS: rotation XYZ / zoom / pan / selection / move / snap / cancel / undo / redo / aim / save / export / copy / add')
+    a.exit(0)
+
+
+if __name__=='__main__':
+    a=app()
+    s=Studio()
+    s.show()
+    s.start()
+    s.job.finished.connect(lambda:QTimer.singleShot(200,run))
+    QTimer.singleShot(9000,lambda:a.exit(1))
+    raise SystemExit(a.exec())
