@@ -18,7 +18,8 @@ ASPECT={2:1.12,3:1.32,5:1.,7:1.}
 MIN_SIZE,MAX_SIZE=.0005,32.
 
 
-ENV=dict(exposure=0.,contrast=1.,saturation=1.,warmth=0.,fog_start=.4,fog_end=192.,
+ENV=dict(bloom=0.,threshold=.8,focus=4.,aperture=0.,
+         exposure=0.,contrast=1.,saturation=1.,warmth=0.,fog_start=.4,fog_end=192.,
          fog_height=128.,bounce=1.,steps=16,dust=0.,grain=0.,vignette=0.)
 EXTRA=dict(softness=.5,blend=.55,pulse=0.,speed=1.,emission=1.,spill=1.,falloff=1.,two_sided=False)
 LOCATION_KEYS=('bounds','ambient','haze','fog','sky','lights','camera','title','bake','cameras','dimension',*ENV)
@@ -70,6 +71,8 @@ def validate_location(p):
             not all(type(x) in (int,float) and math.isfinite(x) for x in c) for c in p['cameras'].values()):
         raise ValueError('Некорректный ракурс')
     for k,v in ENV.items():p.setdefault(k,v)
+    if not all(type(p[k]) in (int,float) and math.isfinite(p[k]) for k in ENV):
+        raise ValueError('Некорректное окружение')
     if p['steps'] not in (0,8,16,32):raise ValueError('Неизвестный профиль качества')
     rgb(p['sky'])
     for l in p['lights']:
@@ -149,6 +152,7 @@ def params(p):
     offset=int(np.prod(atlas['grid'])) if atlas else 0
     data['lcGrid']=[*atlas['grid'],atlas['resolution']] if atlas else [1,1,1,0]
     data['lcGrade']=[p[k] for k in ('exposure','contrast','saturation','warmth')]
+    data['lcLens']=[p[k] for k in ('bloom','threshold','focus','aperture')]
     data['lcAir']=[p[k] for k in ('fog_start','fog_end','fog_height','bounce')]
     data['lcFx']=[p[k] for k in ('steps','dust','grain','vignette')]
     for i,l in enumerate(active):
@@ -194,7 +198,7 @@ vec4 lcRead(int i,int k){
 }
 '''+SHADER+header+'''
     if(any(lessThan(p,vec3(-.001)))||any(greaterThan(p,lcSize+.001)))return albedo;
-    return lcLocal(albedo,p,eye,n,lcSize,lcEnv,lcFog,0,lcCount,0,lcGrid,lcGrade,lcAir,lcFx);
+    return lcLocal(albedo,p,eye,n,lcSize,lcEnv,lcFog,0,lcCount,0,lcGrid,lcGrade,lcAir,lcFx,vec4(0.));
 }
 '''
     def vec(v):return f'vec{len(v)}('+','.join(f'{t:.7f}' for t in v)+')'
@@ -215,7 +219,7 @@ vec4 lcRead(int i,int k){
         cases.append(f'''    {{
         vec3 delta=vec3(cameraBlock-{origin}),localPos=p+delta;
         if(all(greaterThanEqual(localPos,vec3(-.001))) && all(lessThanEqual(localPos,{size}+.001)))
-            return lcLocal(albedo,localPos,eye+delta,n,{size},{vec(data["lcEnv"])},{vec(data["lcFog"])},{start},{start+count},{base},{vec(data["lcGrid"])},{vec(data["lcGrade"])},{vec(data["lcAir"])},{vec(data["lcFx"])});
+            return lcLocal(albedo,localPos,eye+delta,n,{size},{vec(data["lcEnv"])},{vec(data["lcFog"])},{start},{start+count},{base},{vec(data["lcGrid"])},{vec(data["lcGrade"])},{vec(data["lcAir"])},{vec(data["lcFx"])},{vec(data["lcLens"])});
     }}
 ''')
     table=',\n'.join(values or ['vec4(0.)'])
@@ -231,6 +235,42 @@ vec4 lcRead(int i,int k){
     return src+SHADER+header+''.join(cases)+'    return albedo;\n}\n'
 
 
+def surface_focus(p):
+    """Vanilla core programs only see the current material, not the full scene."""
+    rows=locations(p)
+    if not any(r['aperture'] for r in rows):return ''
+    cases=[]
+    for row in rows:
+        b=row['bounds']
+        origin=','.join(str(i) for i in b[:3])
+        size=','.join(str(b[i+3]-b[i]+1)+'.' for i in range(3))
+        cases.append(f'''{{
+            vec3 q=lcPosition-CameraOffset+vec3(CameraBlockPos-ivec3({origin}));
+            if(all(greaterThanEqual(q,vec3(-.001))) && all(lessThanEqual(q,vec3({size})+.001)))
+                return vec2({row['focus']:.6f},{row['aperture']:.6f});
+        }}''')
+    return 'vec2 lcFocus(){'+''.join(cases)+'''return vec2(1.,0.);}
+vec4 lcMaterial(vec4 original){
+    vec2 optics=lcFocus();
+    float radius=min(12.,optics.y*abs(1.-optics.x/max(.05,length(lcPosition))));
+    vec2 dx=dFdx(texCoord0),dy=dFdy(texCoord0);
+    if(radius<.25)return original;
+    vec2 texel=1./vec2(textureSize(Sampler0,0));
+    vec3 rgb=original.rgb;
+    float weight=1.;
+    for(int j=0;j<8;j++){
+        float a=float(j)*.78539816;
+        vec2 offset=(cos(a)*dx+sin(a)*dy)*radius*.65;
+        vec2 coord=texCoord0+clamp(offset,-1.5*texel,1.5*texel);
+        vec4 c=textureGrad(Sampler0,coord,dx,dy);
+        rgb+=c.rgb*c.a;
+        weight+=c.a;
+    }
+    return vec4(mix(original.rgb,rgb/weight,smoothstep(.25,1.5,radius)),original.a);
+}
+'''
+
+
 def once(text,needle,repl):
     if text.count(needle)!=1:raise ValueError('Несовместимый шейдер: '+needle)
     return text.replace(needle,repl)
@@ -242,6 +282,7 @@ def export(p,jar,dest,progress=lambda value:None):
         raise ValueError('Соберите измерения отдельно: шейдер различает области только по координатам.')
     # No project strings or file paths are injected into shader source.
     code=shader(p)
+    focus=surface_focus(p)
     files={'pack.mcmeta':json.dumps({'pack':dict(min_format=104,max_format=104,description='LumenCraft Studio | Java 26.4'),
             'lumencraft':dict(version=4,locations=locations(p))},ensure_ascii=False,allow_nan=False)}
     with ZipFile(jar) as client:
@@ -260,6 +301,12 @@ def export(p,jar,dest,progress=lambda value:None):
                 else:
                     if kind!='terrain':extra+='#include <minecraft:globals.glsl>\n'
                     extra+='#define LC_GAME\n#define lcTime (GameTime*1200.)\n#define lcScreen ScreenSize\n'+code
+                    if focus:
+                        extra+=focus
+                        sample='texture(Sampler0, texCoord0)'
+                        if kind=='terrain':
+                            sample='(UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0f / TextureSize) : sampleNearest(Sampler0, texCoord0, 1.0f / TextureSize))'
+                        src=once(src,sample,'lcMaterial('+sample+')')
                     line='fragColor = calculateFinalColor(color);'
                     src=once(src,line,line+f'''
     fragColor.rgb=lcShade(fragColor.rgb,lcPosition-CameraOffset,-CameraOffset,ivec3(CameraBlockPos));''')

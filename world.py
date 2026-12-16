@@ -56,11 +56,11 @@ def state(b):
     return state(b.get('id',b.get('','air')))[0], tuple(sorted(b.get('properties',{}).items()))
 
 
-def indices(states):
-    bits=max(4,(len(states['palette'])-1).bit_length())
+def indices(states,count=4096,minimum=4):
+    bits=max(minimum,(len(states['palette'])-1).bit_length())
     if len(states['palette'])==1:
-        return np.zeros(4096,dtype=int)
-    i=np.arange(4096,dtype=np.uint64)
+        return np.zeros(count,dtype=int)
+    i=np.arange(count,dtype=np.uint64)
     n=64//bits
     return ((np.asarray(states['data'],dtype=np.uint64)[i//n] >> ((i%n)*bits)) & ((1<<bits)-1)).astype(int)
 
@@ -68,7 +68,7 @@ def indices(states):
 DIMENSIONS={'overworld':'Верхний мир','the_nether':'Незер','the_end':'Энд'}
 
 
-def sections(world,bounds,banners=None,dimension='overworld'):
+def sections(world,bounds,banners=None,dimension='overworld',biomes=None):
     x,y,z,X,Y,Z=bounds
     dim=world/'dimensions/minecraft'/dimension
     for cx in range(x//16,X//16+1):
@@ -80,11 +80,17 @@ def sections(world,bounds,banners=None,dimension='overworld'):
                 for e in c.get('block_entities',[]):
                     if e.get('id')=='minecraft:banner':
                         banners[tuple(int(e[k]) for k in 'xyz')]=patterns(e.get('patterns',[]))
+                    elif e.get('id') in ('minecraft:sign','minecraft:hanging_sign'):
+                        banners[tuple(int(e[k]) for k in 'xyz')]=e
             for s in c.get('sections',[]):
                 cy=int(s['Y'])
                 if not y//16<=cy<=Y//16 or 'block_states' not in s:
                     continue
                 bs=s['block_states']
+                if biomes is not None and 'biomes' in s:
+                    biome=s['biomes']
+                    names=np.array([str(v).removeprefix('minecraft:') for v in biome['palette']])
+                    biomes[cx,cy,cz]=names[indices(biome,64,1)].reshape(4,4,4)
                 pal=[state(v) for v in bs['palette']]
                 yield (16*cx,16*cy,16*cz),pal,indices(bs).reshape(16,16,16)
 
@@ -94,9 +100,9 @@ def patterns(entries):
                  for v in entries[:16] if 'pattern' in v and 'color' in v)
 
 
-def blocks(world,bounds,banners=None,dimension='overworld'):
+def blocks(world,bounds,banners=None,dimension='overworld',biomes=None):
     x,y,z,X,Y,Z=bounds
-    for (a,b,c),pal,ids in sections(world,bounds,banners,dimension):
+    for (a,b,c),pal,ids in sections(world,bounds,banners,dimension,biomes):
         mask=np.array([name not in AIR for name,_ in pal])[ids]
         for j,k,i in zip(*np.where(mask)):
             p=(a+int(i),b+int(j),c+int(k))
@@ -128,17 +134,23 @@ def overview(world,cx,cz,r=48,dimension='overworld'):
     return image,height
 
 
-def displays(world,bounds,dimension='overworld'):
+def uid(e):
+    return ''.join(f'{int(x)&0xffffffff:08x}' for x in e.get('UUID',()))
+
+
+def displays(world,bounds,dimension='overworld',parents=None):
     x,_,z,X,_,Z=bounds
     folder=world/'dimensions/minecraft'/dimension/'entities'
     seen=set()
     for a in range(x//16-1,X//16+2):
         for b in range(z//16-1,Z//16+2):
             c=chunk(folder,a,b)
-            stack=list(c.get('Entities',[])) if c else []
+            stack=[(e,None) for e in c.get('Entities',[])] if c else []
             while stack:
-                e=stack.pop()
-                stack.extend(e.get('Passengers',[]))
+                e,parent=stack.pop()
+                identity=uid(e)
+                stack.extend((child,identity or parent) for child in e.get('Passengers',[]))
+                if parents is not None and identity:parents[identity]=parent
                 key=tuple(e.get('UUID',()))
                 if not e['id'].endswith('_display') or (key and key in seen):
                     continue

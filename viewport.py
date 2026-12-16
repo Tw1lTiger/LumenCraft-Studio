@@ -9,6 +9,7 @@ from gizmo import Handles
 
 import lighting
 import bake
+from optics import Lens
 from scene import TRI
 
 VS='''#version 330
@@ -25,6 +26,8 @@ void main(){
 }'''
 FS='''#version 330
 uniform sampler2DArray tiles;
+uniform sampler2DArray emission;
+uniform bool hasEmission;
 uniform vec3 eye;
 uniform int selected;
 uniform int lit;
@@ -42,9 +45,13 @@ void main(){
     vec3 n=abs(normalize(cross(dFdx(p),dFdy(p))));
     vec3 base=t.rgb*(.74+.26*n.y+.09*n.z);
     vec3 col=lit==1 && gl_FragCoord.x>=splitAt?lcShade(base,p,eye):base;
+    if(hasEmission && lit==1 && gl_FragCoord.x>=splitAt){
+        vec4 glow=texture(emission,tex);
+        col=max(col,glow.rgb*glow.a*1.5);
+    }
     if(splitAt>0. && abs(gl_FragCoord.x-splitAt)<1.)col=vec3(1.,.8,.4);
     if(objectId==selected)col=mix(col,vec3(1,.68,.25),.38);
-    frag=vec4(col,1.);
+    frag=vec4(col,t.a);
 }'''
 
 
@@ -105,8 +112,10 @@ class View(QOpenGLWidget):
         try:
             self.ctx=gl.create_context(require=330)
             self.program=self.ctx.program(vertex_shader=VS,fragment_shader=FS)
+            self.lens=Lens(self.ctx)
             self.lights=None
             self.program['lcLights'].value=1
+            self.program['emission'].value=5
             self.atlas=None
             self.baked=None
             self.program['lcBake'].value=2
@@ -127,12 +136,9 @@ class View(QOpenGLWidget):
     def upload(self):
         mesh,images=self.data[:2]
         if self.vao:
-            self.vao.release()
-            self.reverse_vao.release()
-            self.order.release()
-            self.reverse_order.release()
-            self.buffer.release()
-            self.texture.release()
+            for obj in (self.vao,self.reverse_vao,self.order,self.reverse_order,
+                        self.buffer,self.texture,self.blend_order,self.blend_vao,self.emission):
+                if obj is not None:obj.release()
             self.vao=None
         self.pending=False
         if len(images)>self.ctx.info['GL_MAX_ARRAY_TEXTURE_LAYERS']:
@@ -141,13 +147,59 @@ class View(QOpenGLWidget):
         self.texture=self.ctx.texture_array((64,64,len(images)),4,images.tobytes())
         self.texture.filter=gl.NEAREST,gl.NEAREST
         self.texture.repeat_x=self.texture.repeat_y=False
+        maps=getattr(self.data[2],'emissive',{})
+        self.program['hasEmission'].value=bool(maps)
+        self.emission=None
+        if maps:
+            atlas=np.zeros_like(images)
+            for layer,image in maps.items():atlas[layer]=image
+            self.emission=self.ctx.texture_array((64,64,len(images)),4,atlas.tobytes())
+            self.emission.filter=gl.NEAREST,gl.NEAREST
+        self.billboards=[]
+        self.billboard_angles=None
+        for index,(mode,origin) in getattr(self.data[2],'billboards',{}).items():
+            j=np.flatnonzero(mesh[:,0,6]==index)[0]
+            self.billboards.append((j,mode,origin,mesh[j,:,:3].copy()-origin))
         self.buffer=self.ctx.buffer(mesh.tobytes())
         layout=[(self.buffer,'3f 3f 1f','xyz','uv','id')]
-        indices=(np.arange(len(mesh),dtype='u4')[:,None]*4+np.asarray(TRI,dtype='u4')).reshape(-1,3)
+        self.frame_ids={}
+        alpha=images[:,:,:,3]
+        transparent=((alpha>=31)&(alpha<255)).any(axis=(1,2))[mesh[:,0,5].astype(int)]
+        self.blend_order=self.blend_vao=None
+        self.sorted_eye=None
+        indices=np.arange(len(mesh),dtype='u4')[:,None]*4+np.asarray(TRI,dtype='u4')
+        if transparent.any():
+            self.blend_mask=transparent
+            self.blend_centers=mesh[transparent,:,:3].mean(axis=1)
+            self.blend_indices=indices[transparent]
+            self.blend_order=self.ctx.buffer(reserve=self.blend_indices.nbytes)
+            self.blend_vao=self.ctx.vertex_array(self.program,layout,self.blend_order)
+        visible=~transparent
+        if hasattr(self.data[2],'buried'):visible &= ~self.data[2].buried
+        indices=indices[visible].reshape(-1,3)
+        self.opaque_count=len(indices)*3
+        if not len(indices):indices=np.zeros((1,3),dtype='u4')
         self.order=self.ctx.buffer(indices.tobytes())
         self.reverse_order=self.ctx.buffer(indices[::-1].tobytes())
         self.vao=self.ctx.vertex_array(self.program,layout,self.order)
         self.reverse_vao=self.ctx.vertex_array(self.program,layout,self.reverse_order)
+
+    def face_camera(self):
+        angles=tuple(self.project['camera'][3:])
+        if not self.billboards or self.billboard_angles==angles:return
+        self.billboard_angles=angles
+        az,el=np.radians(angles)
+        mesh=self.data[0]
+        for j,mode,origin,local in self.billboards:
+            a=az if mode!='horizontal' else np.pi
+            b=el if mode!='vertical' else 0.
+            normal=-np.array([np.sin(a)*np.cos(b),np.sin(b),np.cos(a)*np.cos(b)])
+            right=np.array([-np.cos(a),0.,np.sin(a)])
+            mesh[j,:,:3]=origin+local@np.stack((right,np.cross(normal,right),normal))
+            self.buffer.write(mesh[j].tobytes(),offset=j*mesh[j].nbytes)
+        if self.blend_vao:
+            self.blend_centers=mesh[self.blend_mask,:,:3].mean(axis=1)
+            self.sorted_eye=None
 
     def basis(self):
         x,y,z,az,el=self.project['camera']
@@ -177,6 +229,9 @@ class View(QOpenGLWidget):
         if not self.project:return
         if self.pending:self.upload()
         if not self.vao:return
+        self.face_camera()
+        lens=self.lit and (self.project['bloom'] or self.project['aperture'])
+        if lens:self.lens.begin(ctx.viewport[2:])
         ctx.clear(*lighting.rgb(self.project['sky']),alpha=1.)
         prog=self.program
         n,data=lighting.params(self.project)
@@ -187,7 +242,14 @@ class View(QOpenGLWidget):
             prog[k].value=tuple(map(float,data[k]))
         prog['lcScreen'].value=(self.width()*d,self.height()*d)
         prog['lcTime'].value=time.monotonic()%1200
-        animate=self.measure or self.lit and (self.project['dust'] or any(l['enabled'] and l['pulse'] for l in self.project['lights']))
+        animations=getattr(self.data[2],'animations',{})
+        tick=int(time.monotonic()*20)
+        for layer,(frames,times) in animations.items():
+            frame=int(np.searchsorted(times,tick%times[-1],side='right'))
+            if self.frame_ids.get(layer)!=frame:
+                self.texture.write(frames[frame].tobytes(),viewport=(0,0,layer,64,64,1))
+                self.frame_ids[layer]=frame
+        animate=self.measure or animations or self.lit and (self.project['dust'] or any(l['enabled'] and l['pulse'] for l in self.project['lights']))
         interval=16 if self.measure else 33
         if self.animation.interval()!=interval:self.animation.setInterval(interval)
         if animate and not self.animation.isActive():self.animation.start()
@@ -213,9 +275,13 @@ class View(QOpenGLWidget):
             if self.lights is not None:self.lights.release()
             self.lights=ctx.texture((width,height),4,dtype='f4')
             self.lights.filter=gl.NEAREST,gl.NEAREST
+            self.previous_records=None
         pixels=np.zeros((width*height,4),'f4')
         pixels[:length]=lighting.records(data).reshape(-1,4)
-        self.lights.write(pixels.tobytes())
+        payload=pixels.tobytes()
+        if payload!=self.previous_records:
+            self.lights.write(payload)
+            self.previous_records=payload
         self.lights.use(1)
         prog['vp'].write(self.matrix().T.astype('f4').tobytes())
         prog['eye'].value=tuple(self.project['camera'][:3])
@@ -224,8 +290,9 @@ class View(QOpenGLWidget):
         prog['splitAt'].value=self.split*self.width()*d/100
         prog['cut'].value=self.cut
         self.texture.use(0)
+        if self.emission:self.emission.use(5)
         # Resolve the nearest non-transparent texel before evaluating the light loop.
-        if self.prepass and self.lit and n>=4:
+        if self.opaque_count and self.prepass and self.lit and n>=4:
             prog['lit'].value=0
             self.vao.render()
             prog['lit'].value=1
@@ -233,7 +300,18 @@ class View(QOpenGLWidget):
             # With equal depth the last triangle wins; preserve first-hit ordering.
             try:self.reverse_vao.render()
             finally:ctx.depth_func='<'
-        else:self.vao.render()
+        elif self.opaque_count:self.vao.render()
+        if self.blend_vao:
+            eye=tuple(self.project['camera'][:3])
+            if self.sorted_eye!=eye:
+                distances=((self.blend_centers-eye)**2).sum(axis=1)
+                self.blend_order.write(self.blend_indices[np.argsort(distances)[::-1]].tobytes())
+                self.sorted_eye=eye
+            ctx.enable(gl.BLEND)
+            ctx.blend_func=gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA
+            try:self.blend_vao.render()
+            finally:ctx.disable(gl.BLEND)
+        if lens:self.lens.finish(fbo,self.project,self.split)
         now=time.perf_counter()
         elapsed=now-self.frame_start
         self.frames+=1
@@ -261,9 +339,14 @@ class View(QOpenGLWidget):
             mask=(v>=0)&(v<=1)&(w>=0)&(w<=1)&(t>.01)&(eye[1]+t*direction[1]<=self.cut)
         for j in np.argsort(np.where(mask,t,np.inf)):
             if not mask[j]:break
+            if hasattr(self.data[2],'buried') and self.data[2].buried[j]:continue
             uv=mesh[j,:,3:5]
             col,row=np.clip((64*(uv[0]+v[j]*(uv[1]-uv[0])+w[j]*(uv[3]-uv[0]))).astype(int),0,63)
-            if self.data[1][int(mesh[j,0,5]),row,col,3]>=31:
+            layer=int(mesh[j,0,5])
+            pixels=self.data[1][layer]
+            if layer in getattr(self.data[2],'animations',{}):
+                pixels=self.data[2].animations[layer][0][self.frame_ids.get(layer,0)]
+            if pixels[row,col,3]>=31:
                 return int(mesh[j,0,6]),(eye+direction*t[j]).tolist()
 
     def aim(self,at):

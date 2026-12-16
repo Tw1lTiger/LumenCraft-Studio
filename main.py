@@ -10,7 +10,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QThread, QSize, QTimer, QSettings,Signal
 from PySide6.QtGui import QFontDatabase, QSurfaceFormat, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-    QHBoxLayout, QLabel, QPushButton, QListWidget, QLineEdit,
+    QHBoxLayout, QLabel, QPushButton, QListWidget, QLineEdit,QTreeWidget,QTreeWidgetItem,
     QDoubleSpinBox, QFileDialog, QCheckBox, QMessageBox,
     QScrollArea, QSplitter, QTabWidget, QSizePolicy,QDialog,QInputDialog,QComboBox,QProgressDialog)
 from skin import STYLE, icon, AXES, KINDS
@@ -242,7 +242,7 @@ class Studio(QMainWindow):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.6.1 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   0.7 · Java 26.4')
         self.render=None
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
@@ -397,7 +397,11 @@ class Studio(QMainWindow):
         self.search.setPlaceholderText('Поиск по модели…')
         self.search.textChanged.connect(self.filter)
         left.addWidget(self.search)
-        self.objects = QListWidget()
+        self.objects = QTreeWidget()
+        self.objects.setHeaderHidden(True)
+        self.objects.setUniformRowHeights(True)
+        self.objects.setIndentation(14)
+        self.object_items=[]
         left.addWidget(self.objects, 2)
         self.objects.itemClicked.connect(self.focus_object)
         self.detail = label(left, 'Выберите объект в 3D')
@@ -609,9 +613,13 @@ class Studio(QMainWindow):
                                    ('bounce','Отражения',0,8,.05),('exposure','Экспозиция',-4,4,.05),
                                    ('contrast','Контраст',0,3,.025),('saturation','Насыщенность',0,3,.025),
                                    ('warmth','Теплота',-1,1,.01),('grain','Зерно',0,.3,.005),
-                                   ('vignette','Виньетка',0,1,.01)]:
+                                   ('vignette','Виньетка',0,1,.01),('bloom','Bloom',0,3,.02),
+                                   ('threshold','Порог света',0,2,.02),('focus','Фокус, блоки',.05,192,.1),
+                                   ('aperture','Размытие',0,24,.2)]:
             if k=='exposure':label(environment,'Цвет и оптика','section')
             self.slider(environment,text,k,spin(lo,hi,step,lambda v,key=k:self.edit(key,v,True)))
+        button(environment,'Фокус по центру кадра',self.focus_center)
+        button(environment,'Сохранить кадр PNG…',self.capture)
         environment.addStretch()
         self.sky.setToolTip('Фон предпросмотра. В игре небо управляется Minecraft.')
         right.addStretch()
@@ -794,6 +802,24 @@ class Studio(QMainWindow):
         self.view.measure=self.fps.isHidden()
         self.fps.setVisible(self.view.measure)
         self.view.update()
+
+    def focus_center(self):
+        if not self.p:return
+        hit=self.view.pick(self.view.width()/2,self.view.height()/2)
+        if not hit:return self.notify('В центре кадра нет поверхности')
+        self.values['focus'].setValue(float(np.linalg.norm(self.view.basis()[0]-hit[1])))
+
+    def capture(self):
+        if not self.p:return
+        path=QFileDialog.getSaveFileName(self,'Кадр без панелей','LumenCraft.png','PNG (*.png)')[0]
+        if not path:return
+        index=self.view.selected
+        try:
+            self.view.selected=-1
+            if not self.view.grabFramebuffer().save(path,'PNG'):self.error('Не удалось записать PNG')
+        finally:
+            self.view.selected=index
+            self.view.update()
 
     def timeline(self):
         if not self.p or not self.history:return self.notify('История пуста')
@@ -1056,8 +1082,7 @@ class Studio(QMainWindow):
         self.title.setToolTip(self.title.text())
         _,_,objects,stats,issues = job.result
         self.info.setText(f"{stats['blocks']} блоков  ·  {stats['display']} Display")
-        self.objects.clear()
-        self.objects.addItems([('◇  ' if display else '▪  ')+name for name,_,display in objects])
+        self.build_tree(objects)
         self.search.clear()
         self.detail.setText('Выберите объект в 3D')
         self.cut.setRange(1,self.p['bounds'][4]-self.p['bounds'][1]+1)
@@ -1319,7 +1344,9 @@ class Studio(QMainWindow):
         else:
             self.tabs.setCurrentIndex(1)
             self.view.selected = index
-            self.objects.setCurrentRow(index)
+            item=self.object_items[index]
+            self.objects.setCurrentItem(item)
+            self.objects.scrollToItem(item)
             self.detail.setText(self.view.data[2][index][0]+'\n'+ '   '.join(f'{v:.2f}' for v in np.add(pos,self.p['bounds'][:3])))
         self.view.update()
 
@@ -1327,6 +1354,7 @@ class Studio(QMainWindow):
         if not self.p:return
         mesh,images,objects,stats,issues=self.view.data
         details=[f'{len(mesh):,} граней · {len(images)} текстур · {len(objects)} объектов',
+                 f'Скрытых граней: {stats["buried"]} · Анимаций: {len(objects.animations)} · Карт свечения: {len(objects.emissive)}',
                  f'Геометрия и пиксели в памяти: {(mesh.nbytes+images.nbytes)/2**20:.1f} МБ',
                  f'Активных источников и зон: {sum(bool(l["enabled"]) for l in self.p["lights"])}']
         if self.view.selected>=0:
@@ -1360,16 +1388,58 @@ class Studio(QMainWindow):
         target[axis]+=1 if self.view.basis()[0][axis]>=center[axis] else -1
         self.add(2,lighting.light(2,center,target,width=w,height=h))
 
+    def build_tree(self,objects):
+        self.objects.clear()
+        self.object_items=[]
+        roots=[QTreeWidgetItem(self.objects,[text]) for text in ('Блоки','Display и мебель')]
+        nodes={}
+        for i,(name,_,display) in enumerate(objects):
+            item=QTreeWidgetItem([name])
+            item.setData(0,Qt.UserRole,i)
+            item.setToolTip(0,objects.materials[i][:250])
+            self.object_items.append(item)
+            if display and objects.ids[i]:nodes[objects.ids[i]]=item
+        groups={}
+        for i,(name,_,display) in enumerate(objects):
+            item=self.object_items[i]
+            if display:
+                parent=objects.parents.get(objects.ids[i])
+                if parent and parent not in nodes:
+                    nodes[parent]=QTreeWidgetItem(roots[1],['Группа '+parent[:8]])
+                owner=nodes.get(parent,roots[1])
+                if owner is item:owner=roots[1]
+            else:
+                if name not in groups:groups[name]=QTreeWidgetItem(roots[0],[name])
+                owner=groups[name]
+                item.setText(0,objects.ids[i].split(':')[-1])
+            owner.addChild(item)
+        for group in groups.values():group.setText(0,f'{group.text(0)}  ·  {group.childCount()}')
+        for root in roots:root.setExpanded(True)
+
     def focus_object(self,item):
-        i = self.objects.row(item)
+        i=item.data(0,Qt.UserRole)
+        if i is None:
+            item.setExpanded(not item.isExpanded())
+            return
         pos = self.view.data[2][i][1]
         self.place = None
         self.pick(i,pos)
         self.view.aim(pos)
 
     def filter(self,text):
-        for i in range(self.objects.count()):
-            self.objects.setRowHidden(i,text.lower() not in self.objects.item(i).text().lower())
+        needle=text.strip().casefold()
+        root=self.objects.invisibleRootItem()
+        queue=[root]
+        for item in queue:
+            queue.extend(item.child(i) for i in range(item.childCount()))
+        for item in reversed(queue[1:]):
+            i=item.data(0,Qt.UserRole)
+            words=item.text(0)
+            if i is not None:words+=' '+self.view.data[2][i][0]+' '+self.view.data[2].materials[i]
+            visible=not needle or needle in words.casefold() or any(
+                not item.child(j).isHidden() for j in range(item.childCount()))
+            item.setHidden(not visible)
+            if needle and visible:item.setExpanded(True)
 
     def add(self,kind,copy=None):
         if not self.p:return

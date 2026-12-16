@@ -65,7 +65,7 @@ def validate(row):
 def geometry(data):
     mesh,images,objects=data[:3]
     # Ignore transparent panes and holes rather than treating every sprite as a wall.
-    opaque=np.array([not any(k in name for k in ('glass','water','ice_pane','portal'))
+    opaque=np.array([not any(k in name for k in ('glass','water','ice_pane','portal','text_display'))
                      for name,_,_ in objects])
     layer=mesh[:,0,5].astype(int)
     coverage=(images[:,:,:,3]>=160).mean((1,2))

@@ -87,7 +87,7 @@ float lcFogDistance(vec3 eye,vec3 dir,float endRay,vec3 ext,bool box){
     return max(0.,min(endRay,interval.y)-max(0.,interval.x));
 }
 vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFog,int first,int last,
-             int base,vec4 grid,vec4 grade,vec4 air,vec4 fx){
+             int base,vec4 grid,vec4 grade,vec4 air,vec4 fx,vec4 lens){
     vec3 ray=p-eye;
     float distanceToEye=max(length(ray),.0001);
     vec3 dir=ray/distanceToEye;
@@ -159,6 +159,19 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
         if(a.w==4.)continue;
         float closest=clamp(dot(a.xyz-eye,dir),0.,distanceToEye);
         float off=length(eye+dir*closest-a.xyz);
+        if(lens.x>0. && closest>0. && tuning.w>0.){
+            float peak=max(power.r,max(power.g,power.b))*tuning.w;
+            float excess=max(0.,peak-lens.y);
+            float spread=.045+.022*closest;
+            float radial=off;
+            if(a.w>=2.){
+                vec3 h=eye+dir*closest-a.xyz;
+                vec2 r=vec2(dot(h,right),dot(h,up));
+                radial=length(vec3(max(abs(r)-extent,vec2(0.)),dot(h,axis)));
+            }
+            float visible=lcShadow(eye-a.xyz,axis,right,up,shadowSize,a.w,offset,int(grid.w),tuning.y);
+            mist+=c.rgb*visible*excess*lens.x*.23*exp(-radial/spread);
+        }
         if(visibility>0. && a.w==3. && !legacy){
             vec3 nearRay=eye+dir*closest-a.xyz;
             vec2 uv=vec2(dot(nearRay,right),dot(nearRay,up))/extent;
