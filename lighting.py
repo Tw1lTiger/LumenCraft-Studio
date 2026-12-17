@@ -6,6 +6,8 @@ import math
 import numpy as np
 import bake
 import sequence
+import pixels
+import film
 import world
 from resources import Assets
 
@@ -24,7 +26,10 @@ ENV=dict(bloom=0.,threshold=.8,focus=4.,aperture=0.,
          exposure=0.,contrast=1.,saturation=1.,warmth=0.,fog_start=.4,fog_end=192.,
          fog_height=128.,bounce=1.,steps=16,dust=0.,grain=0.,vignette=0.)
 EXTRA=dict(softness=.5,blend=.55,pulse=0.,speed=1.,emission=1.,spill=1.,falloff=1.,two_sided=False,scatter=.35)
-LOOK_FIELDS=('ambient','haze','fog','sky','lights','surfaces','layers','solo',*ENV)
+EFFECTS=dict(glitch=0.,moving_noise=0.,flakes=0.,fall_speed=1.,flake_size=2.,screen_blur=0.)
+ENV.update(EFFECTS)
+ATMOS=('ambient','haze','fog','sky',*ENV)
+LOOK_FIELDS=(*ATMOS,'lights','surfaces','layers','solo','spheres','paint')
 LOCATION_KEYS=('bounds','camera','title','bake','cameras','dimension','variants',*LOOK_FIELDS)
 STRIDE=7
 WINDOW=dict(bars=True,bar_y=0.,bar_height=.13,bar_count=1)
@@ -72,11 +77,31 @@ def validate_location(p,variant=False):
     p.setdefault('bake',None)
     p.setdefault('cameras',{})
     p.setdefault('surfaces',{})
+    pixels.validate(p.setdefault('paint',{}))
+    for k,v in ENV.items():p.setdefault(k,v)
+    for sphere in p.setdefault('spheres',[]):
+        if (not isinstance(sphere['name'],str) or type(sphere['enabled'])!=bool or
+                len(sphere['pos'])!=3 or not np.isfinite(sphere['pos']).all() or not .05<=sphere['radius']<=256):
+            raise ValueError('Неверная сфера окружения')
+        if set(sphere['env'])!=set(ATMOS):raise ValueError('Неполное окружение сферы')
+        rgb(sphere['env']['fog'])
+        rgb(sphere['env']['sky'])
+    for env in [p,*(s['env'] for s in p['spheres'])]:
+        if any(type(env[k]) not in (int,float) or not math.isfinite(env[k]) for k in ('ambient','haze',*ENV)):
+            raise ValueError('Некорректное окружение')
+        if env['steps'] not in (0,8,16,32):raise ValueError('Неизвестный профиль качества')
+        if (env['moving_noise'] not in (0,1) or not 0<=env['glitch']<=1 or not 0<=env['flakes']<=1
+                or not .1<=env['fall_speed']<=5 or not .5<=env['flake_size']<=10 or not 0<=env['screen_blur']<=14):
+            raise ValueError('Недопустимые параметры эффектов окружения')
     sequence.validate(p)
     if not variant:
         variants=p.setdefault('variants',{})
         if not isinstance(variants,dict):raise ValueError('Неверные варианты освещения')
         for name,state in variants.items():
+            if isinstance(state,dict):
+                state.setdefault('spheres',[])
+                state.setdefault('paint',{})
+                for k,v in EFFECTS.items():state.setdefault(k,v)
             if not isinstance(name,str) or not name.strip() or not isinstance(state,dict) or set(state)!=set(LOOK_FIELDS):
                 raise ValueError('Неверный вариант освещения')
             validate_location(dict(p,**state,bake=None),True)
@@ -95,10 +120,6 @@ def validate_location(p,variant=False):
     if not isinstance(p['cameras'],dict) or any(not isinstance(c,list) or len(c)!=5 or
             not all(type(x) in (int,float) and math.isfinite(x) for x in c) for c in p['cameras'].values()):
         raise ValueError('Некорректный ракурс')
-    for k,v in ENV.items():p.setdefault(k,v)
-    if not all(type(p[k]) in (int,float) and math.isfinite(p[k]) for k in ENV):
-        raise ValueError('Некорректное окружение')
-    if p['steps'] not in (0,8,16,32):raise ValueError('Неизвестный профиль качества')
     rgb(p['sky'])
     for l in p['lights']:
         if (type(l['kind'])!=int or l['kind'] not in range(len(TYPES)) or not isinstance(l['name'],str)
@@ -114,7 +135,7 @@ def validate_location(p,variant=False):
         if l['kind']==2:
             for k,v in WINDOW.items():l.setdefault(k,v)
             if (not .001<=l['bar_height']<=64 or not -32<=l['bar_y']<=32
-                    or l['bar_count'] not in range(1,33)):
+                    or l['bar_count'] not in range(33)):
                 raise ValueError('Неверный размер переплёта')
         if l['kind'] in AREA:
             if 'height' not in l:
@@ -168,19 +189,39 @@ def rgb(s):
     return [int(s[j:j+2],16)/255 for j in (1,3,5)]
 
 
+def environment(p):
+    for sphere in reversed(p['spheres']):
+        if sphere['enabled'] and math.dist(p['camera'][:3],sphere['pos'])<=sphere['radius']:
+            return dict(p,**sphere['env'])
+    return p
+
+
+def atmosphere(p):
+    data={'lcEnv':[p['ambient'],p['haze']],'lcFog':rgb(p['fog'])}
+    for key,fields in [('lcGrade','exposure contrast saturation warmth'),('lcLens','bloom threshold focus aperture'),
+                       ('lcAir','fog_start fog_end fog_height bounce'),('lcFx','steps dust grain vignette')]:
+        data[key]=[p[k] for k in fields.split()]
+    if p['moving_noise']:data['lcFx'][2]*=-1
+    return data
+
+
+def zones(row):
+    return [s for s in row['spheres'] if s['enabled']]
+
+
+def has_beams(row):
+    return row['steps'] or any(s['env']['steps'] for s in zones(row))
+
+
 def params(p,seconds=None):
-    dims=np.subtract(p['bounds'][3:],p['bounds'][:3])+1
-    data={'lcSize':dims,'lcEnv':[p['ambient'],p['haze']],'lcFog':rgb(p['fog'])}
+    data=atmosphere(p)
+    data['lcSize']=np.subtract(p['bounds'][3:],p['bounds'][:3])+1
     active=sequence.active(p)
     surfaces=p.get('surfaces',{})
     for key in 'ABCDEFG':data['lc'+key]=np.zeros((len(active)+len(surfaces),4),'f4')
     atlas=bake.active(p)
     offset=int(np.prod(atlas['grid'])) if atlas else 0
     data['lcGrid']=[*atlas['grid'],atlas['resolution']] if atlas else [1,1,1,0]
-    data['lcGrade']=[p[k] for k in ('exposure','contrast','saturation','warmth')]
-    data['lcLens']=[p[k] for k in ('bloom','threshold','focus','aperture')]
-    data['lcAir']=[p[k] for k in ('fog_start','fog_end','fog_height','bounce')]
-    data['lcFx']=[p[k] for k in ('steps','dust','grain','vignette')]
     for i,l in enumerate(active):
         if l['kind'] not in range(len(TYPES)):raise ValueError('Неизвестный источник')
         axis=np.subtract(l['target'],l['pos'])
@@ -292,7 +333,7 @@ vec4 lcRead(int i,int k){
     def vec(v):return f'vec{len(v)}('+','.join(f'{t:.7f}' for t in v)+')'
     def beams(table,row,atlas,tracks):
         lines=['vec3 shafts=vec3(0.);']
-        if stage=='vsh' or not row['steps']:return lines[0]
+        if stage=='vsh' or not has_beams(row):return lines[0]
         for i,(a,b,c,shape,frame,tuning,anim) in enumerate(table):
             if a[3] not in (1,2) or shape[1]<=0 or (c[3]<=0 and i not in tracks):continue
             axis=b[:3].astype(float)-a[:3]
@@ -335,7 +376,7 @@ vec4 lcRead(int i,int k){
         tracks={}
         for i,lamp in enumerate(sequence.active(row)):
             if not lamp.get('keys'):continue
-            if stage=='fsh' and (lamp['kind'] not in (1,2) or not row['steps'] or lamp['volume']<=0):continue
+            if stage=='fsh' and (lamp['kind'] not in (1,2) or not has_beams(row) or lamp['volume']<=0):continue
             name=f'lcTrack{area}_{i}'
             tracks[i]=name
             functions.append(sequence.function(name,lamp['keys'],vec))
@@ -354,11 +395,16 @@ vec4 lcRead(int i,int k){
             for i,name in tracks.items():values[(start+i)*STRIDE+2]=name+'()'
         origin='ivec3('+','.join(str(int(x)) for x in row['bounds'][:3])+')'
         size=vec(data['lcSize'])
+        setup=''.join(f'vec{len(v)} {k}={vec(v)};' for k,v in atmosphere(row).items())
+        for s in zones(row):
+            setup+=f'if(distance(eye+delta,{vec(s["pos"])})<={s["radius"]:.7f}){{'
+            setup+=''.join(f'{k}={vec(v)};' for k,v in atmosphere(s['env']).items())+'}'
         cases.append(f'''    {{
         vec3 delta=vec3(cameraBlock-{origin}),localPos=p+delta;
         if(all(greaterThanEqual(localPos,vec3(-.001))) && all(lessThanEqual(localPos,{size}+.001))){{
+            {setup}
             {shafts}
-            return lcLocal(albedo,localPos,eye+delta,n,{size},{vec(data["lcEnv"])},{vec(data["lcFog"])},{start},{start+count},{len(row['surfaces'])},{base},{vec(data["lcGrid"])},{vec(data["lcGrade"])},{vec(data["lcAir"])},{vec(data["lcFx"])},{vec(data["lcLens"])},shafts);
+            return lcLocal(albedo,localPos,eye+delta,n,{size},lcEnv,lcFog,{start},{start+count},{len(row['surfaces'])},{base},{vec(data["lcGrid"])},lcGrade,lcAir,lcFx,lcLens,lcFx.x>0.?shafts:vec3(0.));
         }}
     }}
 ''')
@@ -396,40 +442,73 @@ vec4 lcRead(int i,int k){
     return src+SHADER+header+''.join(cases)+'    return albedo;\n}\n'
 
 
-def surface_focus(p):
-    """Vanilla core programs only see the current material, not the full scene."""
+def screen_files(p):
     rows=locations(p)
-    if not any(r['aperture'] for r in rows):return ''
+    envs=[e for r in rows for e in [r,*(s['env'] for s in zones(r))]]
+    depth=any(e['aperture'] for e in envs)
+    if not depth and not any(e['screen_blur'] or e['glitch'] or e['flakes'] for e in envs):return {}
+    def settings(e):
+        return (f"Profile(vec3({e['screen_blur']:.6f},{e['focus']:.6f},{e['aperture']:.6f}),"
+                f"vec4({e['glitch']:.6f},{e['flakes']:.6f},{e['flake_size']:.6f},{e['fall_speed']:.6f}))")
     cases=[]
     for row in rows:
-        b=row['bounds']
-        origin=','.join(str(i) for i in b[:3])
-        size=','.join(str(b[i+3]-b[i]+1)+'.' for i in range(3))
-        cases.append(f'''{{
-            vec3 q=lcPosition-CameraOffset+vec3(CameraBlockPos-ivec3({origin}));
-            if(all(greaterThanEqual(q,vec3(-.001))) && all(lessThanEqual(q,vec3({size})+.001)))
-                return vec2({row['focus']:.6f},{row['aperture']:.6f});
-        }}''')
-    return 'vec2 lcFocus(){'+''.join(cases)+'''return vec2(1.,0.);}
-vec4 lcMaterial(vec4 original){
-    vec2 optics=lcFocus();
-    float radius=min(12.,optics.y*abs(1.-optics.x/max(.05,length(lcPosition))));
-    vec2 dx=dFdx(texCoord0),dy=dFdy(texCoord0);
-    if(radius<.25)return original;
-    vec2 texel=1./vec2(textureSize(Sampler0,0));
-    vec3 rgb=original.rgb;
-    float weight=1.;
-    for(int j=0;j<8;j++){
-        float a=float(j)*.78539816;
-        vec2 offset=(cos(a)*dx+sin(a)*dy)*radius*.65;
-        vec2 coord=texCoord0+clamp(offset,-1.5*texel,1.5*texel);
-        vec4 c=textureGrad(Sampler0,coord,dx,dy);
-        rgb+=c.rgb*c.a;
-        weight+=c.a;
+        bounds=row['bounds']
+        origin=','.join(str(v) for v in bounds[:3])
+        size=','.join(str(bounds[i+3]-bounds[i]+1)+'.' for i in range(3))
+        cases.append(f'{{vec3 eye=vec3(CameraBlockPos-ivec3({origin}))-CameraOffset;')
+        for s in reversed(zones(row)):
+            center=','.join(f'{v:.7f}' for v in s['pos'])
+            cases.append(f"if(distance(eye,vec3({center}))<={s['radius']:.7f})return {settings(s['env'])};")
+        cases.append(f'if(all(greaterThanEqual(eye,vec3(0.))) && all(lessThan(eye,vec3({size}))))return {settings(row)};}}')
+    files={}
+    passes=[]
+    for i,axis in enumerate(('1.,0.','0.,1.')):
+        name='lens_'+str(i)
+        passes.append(dict(vertex_shader='minecraft:core/screentriangle',fragment_shader='lumencraft:post/'+name,
+            inputs=[dict(sampler_name='In',target='swap' if i else 'minecraft:main',bilinear=True)],
+            output='minecraft:main' if i else 'swap'))
+        extra=''
+        radius='c.a*14.' if i else 'fx.lens.x'
+        if not i and depth:
+            passes[-1]['inputs'].append(dict(sampler_name='Depth',target='minecraft:main',use_depth_buffer=True))
+            extra='uniform sampler2D DepthSampler;\n'
+            # 26.4 uses reversed Z, with a near plane of 0.05 blocks.
+            radius='max(fx.lens.x,fx.lens.z*abs(1.-fx.lens.y*texture(DepthSampler,uv).r*20.))'
+        files['assets/lumencraft/shaders/post/'+name+'.fsh']='''#version 330
+#extension GL_ARB_separate_shader_objects : require
+#include <minecraft:globals.glsl>
+uniform sampler2D InSampler;
+layout(location=0) in vec2 texCoord;
+layout(location=0) out vec4 fragColor;
+'''+extra+film.GLSL+'''
+struct Profile {vec3 lens;vec4 film;};
+Profile profile(){
+'''+ '\n'.join(cases)+'''
+    return Profile(vec3(0.),vec4(0.));
+}
+void main(){
+    Profile fx=profile();
+    vec2 pixel=1./vec2(textureSize(InSampler,0));
+    vec2 dir=vec2('''+axis+''')*pixel;
+    vec2 uv=texCoord;
+    float seconds=GameTime*1200.;
+    if(dir.y>0. && fx.film.x>0.)
+        uv.x=clamp(uv.x+.035*lcTear(texCoord.y/pixel.y,seconds,fx.film.x),0.,1.);
+    vec4 c=texture(InSampler,uv);
+    float radius=min(14.,'''+radius+''');
+    if(radius>.01){
+        c*=.2;
+        for(int j=1;j<=4;j++){
+            vec2 d=dir*radius*(float(j)*.25);
+            c+=(texture(InSampler,clamp(uv+d,0.,1.))+texture(InSampler,clamp(uv-d,0.,1.)))*(.16-.024*float(j));
+        }
     }
-    return vec4(mix(original.rgb,rgb/weight,smoothstep(.25,1.5,radius)),original.a);
+    if(dir.y>0.)c.rgb=lcFilm(c.rgb,texCoord/pixel,seconds,fx.film);
+    fragColor=vec4(c.rgb,dir.x>0.?radius/14.:1.);
 }
 '''
+    files['assets/minecraft/post_effect/end_of_frame.json']=json.dumps(dict(targets={'swap':{}},passes=passes))
+    return files
 
 
 def once(text,needle,repl):
@@ -448,8 +527,7 @@ def game_sources(p,fast):
     fast=fast and can_interpolate(p)
     code=shader(p,'fsh' if fast else '')
     vertex_code=shader(p,'vsh') if fast else ''
-    focus='' if fast else surface_focus(p)
-    return vertex_code,code,focus
+    return vertex_code,code,screen_files(p)
 
 
 def budget(p,fast):
@@ -457,13 +535,13 @@ def budget(p,fast):
     vertex,fragment,focus=game_sources(p,fast)
     counts=[len(sequence.active(r)) for r in rows]
     beams=fragment.count('*lcShaft(')+fragment.count('*lcShaftWindow(')
-    size=len(vertex)+len(fragment)+len(focus)
+    size=len(vertex)+len(fragment)+sum(map(len,focus.values()))
     warnings=[]
     if size>128*1024:warnings.append('Большой шейдер: разделите локации на несколько ZIP.')
     if beams>24:warnings.append('Много лучей: уменьшите яркость ненужных до нуля.')
     if not vertex and max(counts)>16:warnings.append('Более 16 источников на пиксель. Для режима FPS отключите блики.')
     return [f'Максимум источников в локации: {max(counts)} · Лучей в ZIP: {beams}',
-            f'Код освещения: {size/1024:.1f} КиБ · Выборок размытия: {8 if focus else 0}'],warnings
+            f'Код освещения: {size/1024:.1f} КиБ · Проходов по кадру: {2 if focus else 0}'],warnings
 
 
 def export(p,jar,dest,progress=lambda value:None,fast=False):
@@ -473,7 +551,10 @@ def export(p,jar,dest,progress=lambda value:None,fast=False):
         raise ValueError('Карты запекания превышают 16 МиБ. Разделите локации на несколько ZIP.')
     vertex_code,code,focus=game_sources(p,fast)
     fast=bool(vertex_code)
-    files={}
+    drawings=pixels.combined(rows)
+    files={name:pixels.png(tile) for name,tile in drawings.items()}
+    files.update(focus)
+    marked=any(any(bytes.fromhex(tile['mask'])) for tile in drawings.values())
     # Keep editor-only maps out of the game's JSON parser.
     for i,row in enumerate(rows):
         if row['bake']:
@@ -507,15 +588,9 @@ def export(p,jar,dest,progress=lambda value:None,fast=False):
                     src=once(src,'    gl_Position =',setup+'    gl_Position =')
                 else:
                     extra+=code
-                    if focus:
-                        extra+=focus
-                        sample='texture(Sampler0, texCoord0)'
-                        if kind=='terrain':
-                            sample='(UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0f / TextureSize) : sampleNearest(Sampler0, texCoord0, 1.0f / TextureSize))'
-                        src=once(src,sample,'lcMaterial('+sample+')')
                     line='fragColor = calculateFinalColor(color);'
-                    src=once(src,line,line+f'''
-    fragColor.rgb=lcShade(fragColor.rgb,lcPosition-CameraOffset,-CameraOffset,ivec3(CameraBlockPos));''')
+                    src=once(src,line,line+'''
+    fragColor.rgb=lcShade(fragColor.rgb,lcPosition-CameraOffset,-CameraOffset,ivec3(CameraBlockPos));'''+(pixels.GLOW if marked else ''))
                 files[path]=once(src,'void main() {',extra+'\nvoid main() {')
     with tempfile.NamedTemporaryFile(dir=dest.parent,delete=False) as f:tmp=Path(f.name)
     try:
@@ -524,11 +599,12 @@ def export(p,jar,dest,progress=lambda value:None,fast=False):
         with Assets(jar,p['packs']) as assets, ZipFile(tmp,'w',ZIP_DEFLATED) as z:
             for name,body in files.items():z.writestr(name,body)
             for index,name in enumerate(assets.overrides):
+                if name in files:continue
                 progress(50+40*index//len(assets.overrides))
                 z.writestr(name,assets.read(name))
         progress(90)
         with ZipFile(tmp) as z:
-            if z.testzip() or len(z.namelist())!=len(files)+len(assets.overrides):raise IOError('Повреждён архив')
+            if z.testzip() or len(z.namelist())!=len(files.keys()|assets.overrides.keys()):raise IOError('Повреждён архив')
         progress(99)
         tmp.replace(dest)
     finally:tmp.unlink(missing_ok=True)

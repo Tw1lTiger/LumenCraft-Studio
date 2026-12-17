@@ -9,6 +9,7 @@ import moderngl
 from PIL import Image
 
 import lighting,locations,scene,world
+import pixels
 from resources import Assets
 
 
@@ -19,6 +20,11 @@ def compile_pack(ctx,pack,jar):
         return re.sub(r'#include <minecraft:([^>]+)>',replace,source)
 
     with ZipFile(jar) as client:
+        for name in pack.namelist():
+            if name.startswith('assets/lumencraft/shaders/post/') and name.endswith('.fsh'):
+                vs=expand(client.read('assets/minecraft/shaders/core/screentriangle.vsh').decode())
+                ctx.program(vertex_shader=vs.replace('gl_VertexIndex','gl_VertexID'),
+                            fragment_shader=expand(pack.read(name).decode())).release()
         for kind in ('terrain','block','item','entity'):
             prefix='assets/minecraft/shaders/core/'+kind
             vs,fs=[expand(pack.read(prefix+ext).decode()) for ext in ('.vsh','.fsh')]
@@ -78,6 +84,10 @@ def check_beams(ctx):
             p['steps']=16
             lamp['volume']=.7
             bright=sample(ctx,p,camera,fast)[0]
+            if kind==2:
+                lamp.update(bars=True,bar_count=0)
+                assert sample(ctx,p,camera,fast)[0]==bright
+                lamp.update(bars=False,bar_count=1)
             lamp['scatter']=0.
             narrow=sample(ctx,p,camera,fast)
             lamp['scatter']=1.
@@ -94,10 +104,51 @@ def check_beams(ctx):
             lamp['pos'][2]=lamp['target'][2]=.5
 
 
+def check_effects(ctx,path,jar):
+    p=lighting.project(world.SAMPLE,world.BOUNDS)
+    p['variants']['RC1']={k:p[k] for k in lighting.LOOK_FIELDS if k not in (*lighting.EFFECTS,'paint','spheres')}
+    lighting.migrate(p)
+    assert not lighting.screen_files(p)
+    lamp=lighting.light(2,[1,1,1],[2,1,1])
+    lamp['bar_count']=0
+    p['lights']=[lamp]
+    assert lighting.params(p)[1]['lcE'][0][1]==0
+    env={k:p[k] for k in lighting.ATMOS}
+    env.update(flakes=.75,glitch=.35,moving_noise=1,grain=.05,screen_blur=4,aperture=2)
+    zone=dict(name='Зона',pos=[1,1,1],radius=1,env=env,enabled=True)
+    p['spheres']=[zone,dict(zone,env=dict(env,flakes=.4))]
+    p['camera'][:3]=[2,1,1]
+    assert lighting.environment(p)['flakes']==.4
+    p['spheres'][1]['enabled']=False
+    assert lighting.environment(p)['flakes']==.75
+    p['camera'][0]+=.01
+    assert lighting.environment(p)['flakes']==0
+    # Keep the same local fragment in the scene while moving the eye across the boundary.
+    ambient=dict(p,lights=[],haze=0.,ambient=0.)
+    env.update(haze=0.,ambient=2.,grain=0.,bloom=0.)
+    origin=p['bounds'][:3]
+    assert sample(ctx,ambient,[i+1 for i in origin])[0]>sample(ctx,ambient,origin)[0]
+    env.update(grain=.05)
+    name='assets/minecraft/textures/block/oak_planks.png'
+    mask=Image.new('L',(16,16))
+    mask.putpixel((2,3),4)
+    p['paint'][name]=pixels.pack(Image.new('RGBA',mask.size,'white'),mask)
+    for fast in (False,True):
+        lighting.export(p,jar,path,fast=fast)
+        with ZipFile(path) as pack:
+            compile_pack(ctx,pack,jar)
+            assert 'assets/minecraft/post_effect/end_of_frame.json' in pack.namelist()
+            image=Image.open(BytesIO(pack.read(name)))
+            assert image.getpixel((2,3))[3]==251 and image.getpixel((3,3))==(255,)*4
+        row=locations.read(path)[0][0]
+        assert row['paint']==p['paint'] and row['spheres']==p['spheres']
+
+
 def run(tmp):
     jar=world.JARS[0]
     ctx=moderngl.create_standalone_context(require=330)
     check_beams(ctx)
+    check_effects(ctx,Path(tmp)/'effects.zip',jar)
     p=lighting.project(world.SAMPLE,world.BOUNDS,True)
     key='assets/minecraft/textures/block/stone.png'
     for i,color in enumerate(('red','blue')):

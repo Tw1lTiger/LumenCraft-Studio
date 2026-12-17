@@ -290,6 +290,26 @@ class Handles(QWidget):
         def line(a,b,col,width=2):
             q.setPen(QPen(QColor(col),width))
             q.drawLine(QPointF(*a),QPointF(*b))
+        if self.view.project.get('spheres'):
+            vp=self.view.matrix()
+            size=np.array([self.width(),self.height()])*.5
+            for sphere in self.view.project['spheres']:
+                if not sphere['enabled']:continue
+                center=np.array(sphere['pos'])
+                radius=sphere['radius']
+                if np.linalg.norm(center-self.view.basis()[0])<=radius:continue
+                for axis in range(3):
+                    prev=None
+                    for angle in np.linspace(0,np.pi*2,65):
+                        pos=center+radius*np.roll([np.sin(angle),np.cos(angle),0.],axis)
+                        point=vp@np.r_[pos,1.]
+                        cur=size+point[:2]/point[3]*size*[1,-1] if point[3]>.05 else None
+                        if cur is not None and prev is not None:line(prev,cur,'#85aadfff',1)
+                        prev=cur
+                mid=vp@np.r_[center,1.]
+                if mid[3]>.05:
+                    q.setPen(QColor('#aadfff'))
+                    q.drawText(QPointF(*(size+mid[:2]/mid[3]*size*[1,-1])),sphere['name'])
         if not self.drag:
             _,front,right,up=self.view.basis()
             center=np.array([58,self.height()-58])

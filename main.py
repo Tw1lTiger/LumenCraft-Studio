@@ -21,6 +21,7 @@ from viewport import View
 from director import Director
 import sequence
 import playtest
+import painter
 from tempfile import TemporaryDirectory
 
 ROOT = Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent
@@ -247,7 +248,7 @@ class Studio(QMainWindow,Director):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   1.0 RC1 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   1.0 RC2 · Java 26.4')
         self.preview_process=None
         self.preview_timer=QTimer(self)
         self.preview_timer.timeout.connect(self.check_preview)
@@ -308,6 +309,9 @@ class Studio(QMainWindow,Director):
             create_menu.addAction(icon(KINDS[i]),name).triggered.connect(lambda _,k=i:self.add(k))
         self.render_menu=self.menuBar().addMenu('Свет')
         self.render_menu.addAction('Материал выбранного объекта…').triggered.connect(self.edit_surface)
+        self.render_menu.addAction('Рисовать на текстуре · F5').triggered.connect(lambda:self.paint_sprite())
+        self.render_menu.addAction('Все текстуры ресурс-пака…').triggered.connect(lambda:self.paint_sprite(True))
+        QShortcut('F5',self,activated=self.paint_sprite)
         self.render_menu.addAction('Копировать материал').triggered.connect(self.copy_material)
         self.render_menu.addAction('Нанести на выделенные объекты').triggered.connect(self.paste_material)
         self.render_menu.addAction('Материалы локации…').triggered.connect(self.choose_surface)
@@ -525,6 +529,7 @@ class Studio(QMainWindow,Director):
         rail.addStretch()
         work.addWidget(self.view,1)
         scroll = QScrollArea()
+        self.inspector=scroll
         scroll.setMinimumHeight(200)
         scroll.setWidgetResizable(True)
         panel = QWidget()
@@ -580,7 +585,7 @@ class Studio(QMainWindow,Director):
         self.bars.clicked.connect(lambda on:self.edit('bars',on))
         self.shape.rows.addWidget(self.bars)
         for k, text, lo, hi, step in [('power','Мощность',0,25,.1),('radius','Дальность',.01,128,.1),
-                                      ('bar_count','Полосы',1,32,1),('bar_y','Высота полос',-32,32,.025),
+                                      ('bar_count','Полосы',0,32,1),('bar_y','Высота полос',-32,32,.025),
                                       ('bar_height','Толщина',.001,64,.01),
                                       ('width','Ширина',.001,32,.025),('height','Высота',.0005,32,.025),
                                       ('volume','Яркость луча',0,5,.05),('scatter','Рассеивание',0,1,.01)]:
@@ -591,7 +596,7 @@ class Studio(QMainWindow,Director):
                 field.setMinimum(lighting.MIN_SIZE)
             parent=self.shape.rows if k.startswith('bar_') else dimensions if k in ('width','height') else self.energy.rows
             self.slider(parent,text,k,field)
-        self.rows['bar_count'].setToolTip('Количество горизонтальных полос переплёта')
+        self.rows['bar_count'].setToolTip('0 — полностью убрать переплёт, включая вертикальную полосу')
         self.rows['bar_y'].setToolTip('Смещение горизонтальных полос от центра окна в блоках')
         self.rows['bar_height'].setToolTip('Толщина горизонтальной полосы в блоках')
         self.link=compact(form,'chain','Связать пропорции',lambda on:self.edit('linked',on),toggle=True)
@@ -632,6 +637,15 @@ class Studio(QMainWindow,Director):
             b=compact(r,'target','Указать точку кликом в мире',lambda _,k=key:self.arm(k))
             if key=='target':self.targetpick=b
         tr.addStretch()
+        label(environment,'Область действия','section')
+        self.zone=QComboBox()
+        environment.addWidget(self.zone)
+        self.zone.activated.connect(lambda _:self.select(self.list.currentRow()))
+        zr=row(environment)
+        button(zr,'+ Сфера',self.add_zone)
+        self.zone_setup=button(zr,'Положение…',self.configure_zone)
+        self.zone_delete=button(zr,'Удалить',self.delete_zone)
+        self.menuBar().addMenu('Эффекты').addAction('Сфера у камеры').triggered.connect(self.add_zone)
         label(environment, 'Атмосфера', 'section')
         for k,text,step in [('ambient','Фоновый свет',.05),('haze','Дымка',.005)]:
             v = spin(0,3,step,lambda value,key=k:self.edit(key,value,True))
@@ -655,9 +669,16 @@ class Studio(QMainWindow,Director):
                                    ('warmth','Теплота',-1,1,.01),('grain','Зерно',0,.3,.005),
                                    ('vignette','Виньетка',0,1,.01),('bloom','Bloom',0,3,.02),
                                    ('threshold','Порог света',0,2,.02),('focus','Фокус, блоки',.05,192,.1),
-                                   ('aperture','Размытие',0,24,.2)]:
+                                   ('aperture','Диафрагма',0,24,.2),('screen_blur','Размытие',0,14,.1),
+                                   ('glitch','Глитч',0,1,.01),('flakes','Пылинки',0,1,.01),
+                                   ('flake_size','Размер, px',.5,10,.1),('fall_speed','Падение',.1,5,.1)]:
             if k=='exposure':label(environment,'Цвет и оптика','section')
             self.slider(environment,text,k,spin(lo,hi,step,lambda v,key=k:self.edit(key,v,True)))
+            if k=='grain':
+                self.noise_mode=QComboBox()
+                self.noise_mode.addItems(['Зерно · статичное','Зерно · анимированное'])
+                self.noise_mode.activated.connect(lambda i:self.edit('moving_noise',i,True))
+                environment.addWidget(self.noise_mode)
         button(environment,'Фокус по центру кадра',self.focus_center)
         button(environment,'Сохранить кадр PNG…',self.capture)
         environment.addStretch()
@@ -716,6 +737,7 @@ class Studio(QMainWindow,Director):
                                     if self.width()>=1120 else 'Локации')
 
     def tab_changed(self,index):
+        self.inspector.setVisible(index!=2)
         self.tabs.setMinimumHeight(184 if index==2 else 154)
 
     def default_value(self,key):
@@ -786,8 +808,12 @@ class Studio(QMainWindow,Director):
         if not source or self.job or self.view.handles.drag:return
         dest.append(self.snapshot())
         state,index=source.pop()
+        zone=self.zone.currentIndex()
         self.p.update(state)
         self.refresh(index)
+        if 0<zone<self.zone.count():
+            self.zone.setCurrentIndex(zone)
+            self.select(index)
         self.history_state()
         self.changed()
 
@@ -1015,7 +1041,7 @@ class Studio(QMainWindow,Director):
     def apply_look(self,values):
         if not self.p or self.job:return
         self.record()
-        self.p.update(values)
+        self.atmosphere().update(values)
         self.select(self.list.currentRow())
         self.changed()
 
@@ -1024,7 +1050,7 @@ class Studio(QMainWindow,Director):
         name,ok=QInputDialog.getText(self,'Пресет окружения','Название')
         if not ok or not name.strip():return
         looks=json.loads(self.settings.value('looks','{}'))
-        looks[name.strip()]={k:self.p[k] for k in ('ambient','haze','fog','sky',*lighting.ENV)}
+        looks[name.strip()]={k:self.atmosphere()[k] for k in lighting.ATMOS}
         self.settings.setValue('looks',json.dumps(looks))
 
     def load_look(self):
@@ -1165,6 +1191,8 @@ class Studio(QMainWindow,Director):
         self.view.setFocus()
 
     def refresh(self, index):
+        self.zone.clear()
+        self.zone.addItems(['Общее окружение']+[s['name'] for s in self.p['spheres']])
         self.list.blockSignals(True)
         self.list.clear()
         self.list.addItems(['']*len(self.p['lights']))
@@ -1276,12 +1304,16 @@ class Studio(QMainWindow,Director):
             self.name.clear()
             self.heading.setText('Добавьте источник на верхней панели')
             for box in self.coords.values():box.setValue(0)
+        env=self.atmosphere()
+        self.zone_setup.setEnabled(self.zone.currentIndex()>0)
+        self.zone_delete.setEnabled(self.zone.currentIndex()>0)
         for k,v in self.values.items():
-            if k in self.p:v.setValue(self.p[k])
+            if k in env:v.setValue(env[k])
             elif l and k in l:v.setValue(l[k])
-        swatch(self.fog,self.p['fog'])
-        swatch(self.sky,self.p['sky'])
-        self.quality.setCurrentIndex((0,8,16,32).index(self.p['steps']))
+        swatch(self.fog,env['fog'])
+        swatch(self.sky,env['sky'])
+        self.quality.setCurrentIndex((0,8,16,32).index(env['steps']))
+        self.noise_mode.setCurrentIndex(int(env['moving_noise']))
         self.syncing = False
 
     def show_bars(self,on):
@@ -1360,7 +1392,7 @@ class Studio(QMainWindow,Director):
         self.notify(('Кеш' if cached else 'Cycles')+f" · {result['device']} · {result['faces']} граней")
 
     def edit(self,k,v,env=False):
-        target = self.p if env else self.current()
+        target = self.atmosphere() if env else self.current()
         if self.syncing or not target or (not env and self.locked()):return
         if not self.scrubbing:self.record()
         if k in self.sliders and (self.sliders[k].isSliderDown() or self.captions[k].start is not None):
@@ -1393,7 +1425,7 @@ class Studio(QMainWindow,Director):
 
     def tint(self,k):
         env=k in ('fog','sky')
-        target = self.p if env else self.current()
+        target = self.atmosphere() if env else self.current()
         if not target:return
         picker=Picker(target[k],self)
         if picker.exec() and picker.value!=target[k]:
@@ -1445,6 +1477,10 @@ class Studio(QMainWindow,Director):
         self.place=None
         self.pick(i,objects[i][1])
         self.edit_surface()
+
+    def paint_sprite(self,all_textures=False):
+        try:painter.edit(self,all_textures)
+        except Exception as exc:self.error(exc)
 
     def copy_material(self):
         if not self.p or self.view.selected<0:return self.notify('Выберите объект с материалом')
@@ -1594,7 +1630,7 @@ class Studio(QMainWindow,Director):
         if not lighting.can_interpolate(self.p):
             details.append('ZIP: Баланс · для бликов материалов нужны нормали поверхности')
         elif self.fast_zip.isChecked():
-            details.append('ZIP: приоритет FPS · свет по вершинам, без размытия фокуса')
+            details.append('ZIP: приоритет FPS · свет по вершинам')
         else:
             details.append('ZIP: Баланс · свет по пикселям')
         try:

@@ -19,6 +19,67 @@ def action(layout,text,callback):
 
 
 class Director:
+    def atmosphere(self):
+        i=self.zone.currentIndex()-1
+        return self.p['spheres'][i]['env'] if self.p and 0<=i<len(self.p['spheres']) else self.p
+
+    def add_zone(self):
+        if not self.ready():return
+        self.record()
+        zones=self.p['spheres']
+        env={k:self.atmosphere()[k] for k in lighting.ATMOS}
+        zones.append(dict(name=f'Сфера {len(zones)+1}',enabled=True,pos=self.p['camera'][:3],radius=3.,env=env))
+        self.zone.addItem(zones[-1]['name'])
+        self.zone.setCurrentIndex(len(zones))
+        self.tabs.setCurrentIndex(2)
+        self.select(self.list.currentRow())
+        self.changed()
+        self.notify('Сфера создана у камеры. В пересечении действует последняя включённая сфера.')
+
+    def delete_zone(self):
+        if not self.ready() or self.zone.currentIndex()<1:return
+        self.record()
+        self.p['spheres'].pop(self.zone.currentIndex()-1)
+        self.refresh(self.list.currentRow())
+        self.changed()
+
+    def configure_zone(self):
+        if not self.ready() or self.zone.currentIndex()<1:return
+        from PySide6.QtWidgets import QLineEdit
+        index=self.zone.currentIndex()
+        sphere=self.p['spheres'][index-1]
+        dialog=QDialog(self)
+        dialog.setWindowTitle('Сфера окружения')
+        layout=QVBoxLayout(dialog)
+        title=QLineEdit(sphere['name'])
+        layout.addWidget(title)
+        enabled=QCheckBox('Включена')
+        enabled.setChecked(sphere['enabled'])
+        layout.addWidget(enabled)
+        fields=[]
+        bounds=self.p['bounds']
+        for i,key in enumerate(('X','Y','Z','Радиус, блоки')):
+            line=QHBoxLayout()
+            layout.addLayout(line)
+            line.addWidget(QLabel(key))
+            box=Number()
+            box.setRange(*((.05,256) if i==3 else (-30001000,30001000)))
+            box.setDecimals(3)
+            box.setSingleStep(.1)
+            box.setValue(sphere['radius'] if i==3 else bounds[i]+sphere['pos'][i])
+            fields.append(box)
+            line.addWidget(box)
+        def center():
+            for i in range(3):fields[i].setValue(bounds[i]+self.p['camera'][i])
+        action(layout,'Перенести к камере',center)
+        action(layout,'Применить',dialog.accept)
+        if dialog.exec():
+            self.record()
+            sphere.update(name=title.text().strip() or sphere['name'],enabled=enabled.isChecked(),
+                          pos=[fields[i].value()-bounds[i] for i in range(3)],radius=fields[3].value())
+            self.zone.setItemText(index,sphere['name'])
+            self.changed()
+
     def setup_director(self,center,lights):
         menu=self.menuBar().addMenu('Сцена')
         menu.addAction('Слои света…').triggered.connect(self.layer_dialog)

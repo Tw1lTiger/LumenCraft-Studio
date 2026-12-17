@@ -9,6 +9,8 @@ from gizmo import Handles
 
 import lighting
 import sequence
+import pixels
+from PIL import Image
 import bake
 from optics import Lens
 from scene import TRI
@@ -48,7 +50,7 @@ void main(){
     vec3 col=lit==1 && gl_FragCoord.x>=splitAt?lcShade(base,p,eye):base;
     if(hasEmission && lit==1 && gl_FragCoord.x>=splitAt){
         vec4 glow=texture(emission,tex);
-        col=max(col,glow.rgb*glow.a*1.5);
+        col=max(col,glow.rgb*glow.a*2.);
     }
     if(splitAt>0. && abs(gl_FragCoord.x-splitAt)<1.)col=vec3(1.,.8,.4);
     if(objectId==selected)col=mix(col,vec3(1,.68,.25),.38);
@@ -60,7 +62,7 @@ FS=FS_TEMPLATE.replace('/*LIGHTING*/',lighting.shader())
 
 
 def game_program(ctx,project,fast):
-    vertex,fragment,focus=lighting.game_sources(project,fast)
+    vertex,fragment,_=lighting.game_sources(project,fast)
     origin='ivec3('+','.join(map(str,project['bounds'][:3]))+')'
     header='''#version 330
 #extension GL_ARB_separate_shader_objects : require
@@ -77,14 +79,7 @@ uniform vec2 lcScreen;
     lcMultiplier=lcShade(vec3(1.),p,eye,{origin});
     gl_Position=''')
     fs=FS_TEMPLATE.replace('#version 330',header)
-    if focus:
-        # Editor tiles are layers, while vanilla samples a single atlas.
-        focus=focus.replace('lcPosition-CameraOffset','p').replace('CameraBlockPos',origin)
-        focus=focus.replace('length(lcPosition)','length(p-eye)').replace('texCoord0','tex.xy')
-        focus=focus.replace('textureSize(Sampler0,0)','textureSize(tiles,0).xy')
-        focus=focus.replace('textureGrad(Sampler0,coord,','textureGrad(tiles,vec3(coord,tex.z),')
-        fs=fs.replace('texture(tiles,tex)','lcMaterial(texture(tiles,tex))')
-    fs=fs.replace('/*LIGHTING*/',fragment+focus).replace('lcShade(base,p,eye)',f'lcShade(base,p,eye,{origin})')
+    fs=fs.replace('/*LIGHTING*/',fragment).replace('lcShade(base,p,eye)',f'lcShade(base,p,eye,{origin})')
     return ctx.program(vertex_shader=vs,fragment_shader=fs),bool(vertex)
 
 
@@ -188,7 +183,7 @@ class View(QOpenGLWidget):
     def prepare_game(self,project):
         # Moving the camera never recompiles a shader. Bakes are replaced as a unit.
         key=(self.fast,project['bounds'][:3],repr([
-            ({k:v for k,v in r.items() if k not in ('camera','cameras','bake','variants')},id(r['bake']))
+            ({k:v for k,v in r.items() if k not in ('camera','cameras','bake','variants','paint')},id(r['bake']))
             for r in lighting.locations(project)]))
         if key==self.game_key:return self.game_objects
         self.release_game()
@@ -199,7 +194,7 @@ class View(QOpenGLWidget):
             for order in (self.order,self.reverse_order,self.blend_order):
                 self.game_objects.append(self.ctx.vertex_array(prog,layout,order) if order is not None else None)
             prog['emission'].value=5
-            prog['hasEmission'].value=False
+            prog['hasEmission'].value=bool(self.painted)
         except Exception as exc:
             self.release_game()
             self.game_error=str(exc)
@@ -210,6 +205,19 @@ class View(QOpenGLWidget):
     def upload(self):
         self.release_game()
         mesh,images=self.data[:2]
+        self.painted=pixels.preview(self.project)
+        maps=dict(getattr(self.data[2],'emissive',{}))
+        if self.painted:
+            images=images.copy()
+            for i,(path,tint) in getattr(self.data[2],'sprites',{}).items():
+                if path not in self.painted:continue
+                image,mask=pixels.unpack(self.painted[path])
+                images[i]=np.asarray(image.resize((64,64),Image.Resampling.NEAREST))
+                glow=images[i].copy()
+                glow[:,:,3]=np.rint(np.asarray(mask.resize((64,64),Image.Resampling.NEAREST))*63.75)
+                maps[i]=glow
+                if tint:images[i,:,:,:3]=images[i,:,:,:3]*(np.asarray(tint)/255.)
+        self.painted_images=images
         if self.vao:
             for obj in (self.vao,self.reverse_vao,self.order,self.reverse_order,
                         self.buffer,self.texture,self.blend_order,self.blend_vao,self.emission):
@@ -222,12 +230,14 @@ class View(QOpenGLWidget):
         self.texture=self.ctx.texture_array((64,64,len(images)),4,images.tobytes())
         self.texture.filter=gl.NEAREST,gl.NEAREST
         self.texture.repeat_x=self.texture.repeat_y=False
-        maps=getattr(self.data[2],'emissive',{})
         self.program['hasEmission'].value=bool(maps)
         self.emission=None
         if maps:
             atlas=np.zeros_like(images)
-            for layer,image in maps.items():atlas[layer]=image
+            for layer,image in maps.items():
+                atlas[layer]=image
+                if getattr(self.data[2],'sprites',{}).get(layer,(None,))[0] not in self.painted:
+                    atlas[layer,:,:,3]=image[:,:,3]*.75
             self.emission=self.ctx.texture_array((64,64,len(images)),4,atlas.tobytes())
             self.emission.filter=gl.NEAREST,gl.NEAREST
         self.billboards=[]
@@ -302,7 +312,7 @@ class View(QOpenGLWidget):
         ctx.enable_only(gl.DEPTH_TEST)
         ctx.clear(.09,.1,.12)
         if not self.project:return
-        if self.pending:self.upload()
+        if self.pending or self.painted!=pixels.preview(self.project):self.upload()
         if not self.vao:return
         self.face_camera()
         project=self.project if self.surface_preview is None else dict(self.project,surfaces=self.surface_preview)
@@ -316,9 +326,11 @@ class View(QOpenGLWidget):
                     self.preview_mode.emit('Ошибка ZIP · F8')
                     return
                 self.preview_mode.emit('Minecraft · FPS · F8' if self.game_fast else 'Minecraft · Баланс · F8')
-        lens=not game and self.lit and (self.project['bloom'] or self.project['aperture'])
+        project=lighting.environment(project)
+        lens=self.lit and (project['screen_blur'] or project['aperture'] or project['flakes']
+                           or project['glitch'] or not game and project['bloom'])
         if lens:self.lens.begin(ctx.viewport[2:])
-        ctx.clear(*lighting.rgb(self.project['sky']),alpha=1.)
+        ctx.clear(*lighting.rgb(project['sky']),alpha=1.)
         prog=self.program
         seconds=time.monotonic()%1200 if self.playhead is None else self.playhead
         n,data=lighting.params(project,seconds)
@@ -338,7 +350,8 @@ class View(QOpenGLWidget):
                 self.texture.write(frames[frame].tobytes(),viewport=(0,0,layer,64,64,1))
                 self.frame_ids[layer]=frame
         animate=self.measure or animations or self.lit and self.playhead is None and (
-            project['dust'] or any(l['pulse'] or l.get('keys') for l in sequence.active(project)))
+            project['dust'] or project['flakes'] or project['glitch'] or project['grain'] and project['moving_noise']
+            or any(l['pulse'] or l.get('keys') for l in sequence.active(project)))
         interval=16 if self.measure else 33
         if self.animation.interval()!=interval:self.animation.setInterval(interval)
         if animate and not self.animation.isActive():self.animation.start()
@@ -365,9 +378,9 @@ class View(QOpenGLWidget):
             self.lights=ctx.texture((width,height),4,dtype='f4')
             self.lights.filter=gl.NEAREST,gl.NEAREST
             self.previous_records=None
-        pixels=np.zeros((width*height,4),'f4')
-        pixels[:length]=lighting.records(data).reshape(-1,4)
-        payload=pixels.tobytes()
+        buffer=np.zeros((width*height,4),'f4')
+        buffer[:length]=lighting.records(data).reshape(-1,4)
+        payload=buffer.tobytes()
         if payload!=self.previous_records:
             self.lights.write(payload)
             self.previous_records=payload
@@ -405,7 +418,7 @@ class View(QOpenGLWidget):
             ctx.blend_func=gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA
             try:blend.render()
             finally:ctx.disable(gl.BLEND)
-        if lens:self.lens.finish(fbo,self.project,self.split)
+        if lens:self.lens.finish(fbo,dict(project,bloom=0.) if game else project,self.split,seconds)
         now=time.perf_counter()
         elapsed=now-self.frame_start
         self.frames+=1
@@ -438,7 +451,7 @@ class View(QOpenGLWidget):
             uv=mesh[j,:,3:5]
             col,row=np.clip((64*(uv[0]+v[j]*(uv[1]-uv[0])+w[j]*(uv[3]-uv[0]))).astype(int),0,63)
             layer=int(mesh[j,0,5])
-            pixels=self.data[1][layer]
+            pixels=self.painted_images[layer]
             if layer in getattr(self.data[2],'animations',{}):
                 pixels=self.data[2].animations[layer][0][self.frame_ids.get(layer,0)]
             if pixels[row,col,3]>=31:

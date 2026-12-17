@@ -141,6 +141,11 @@ float lcHaze(vec3 eye,vec3 dir,float distanceToEye,vec3 size,vec4 air,float dens
     float path=lcFogDistance(eye-size*.5,dir,distanceToEye,size*.5,true);
     return 1.-exp(-max(0.,min(path,air.y)-air.x)*density*(1.-smoothstep(air.z,air.z+1.,height)));
 }
+float lcRand(vec2 cell){
+    vec3 h=fract(vec3(cell.xyx)*vec3(.1031,.103,.0973));
+    h+=dot(h,h.yzx+33.33);
+    return fract((h.x+h.y)*h.z);
+}
 vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFog,int first,int last,
              int surfaces,int base,vec4 grid,vec4 grade,vec4 air,vec4 fx,vec4 lens,vec3 shafts){
     vec3 ray=p-eye;
@@ -344,6 +349,7 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
     col=mix(vec3(dot(col,vec3(.2126,.7152,.0722))),col,grade.z);
     col=(col-.5)*grade.y+.5;
     vec2 uv=gl_FragCoord.xy/max(lcScreen,vec2(1.))-.5;
-    return max(vec3(0.),col*(1.-fx.w*smoothstep(.04,.5,dot(uv,uv)))+fx.z*(jitter-.5));
+    if(fx.z<0.)jitter=lcRand(floor(gl_FragCoord.xy)+floor(lcTime*24.)*vec2(13.,19.));
+    return max(vec3(0.),col*(1.-fx.w*smoothstep(.04,.5,dot(uv,uv)))+abs(fx.z)*(jitter-.5));
 #endif
 }

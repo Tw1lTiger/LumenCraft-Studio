@@ -522,6 +522,13 @@ def load(folder,bounds,jar,packs=(),dimension='overworld'):
             add(key[0],faces,p,m,True,world.uid(e) or None)
         objects.animations=models.animations
         objects.emissive=models.emissive
+        objects.sprites={}
+        for key,i in models.tex.items():
+            tint=None
+            if isinstance(key,tuple) and len(key)==2 and isinstance(key[1],tuple):key,tint=key
+            if isinstance(key,str) and not key.startswith('skin/'):
+                path=asset('textures',key,'png')
+                if path in source.NameToInfo:objects.sprites[i]=(path,tint)
         names={i:str(k) for k,i in models.tex.items()}
         objects.materials=[', '.join(names.get(i,'?') for i in sorted(ids)) for ids in objects.materials]
     if not arrays:raise ValueError('В выделении нет видимых объектов.')

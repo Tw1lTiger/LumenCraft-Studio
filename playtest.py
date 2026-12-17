@@ -85,6 +85,8 @@ def diagnose(text,code=None):
     if 'vk_error_device_lost' in log or 'gpudevicelossexception' in log:
         return 'Сбой GPU. Выберите «Приоритет FPS» и сократите число объёмных лучей.'
     for line in log.splitlines():
+        if 'post effect' in line and ('failed' in line or 'error' in line):
+            return 'Не загрузилась постобработка. Проверьте end_of_frame и совместимость паков.'
         if ('shader' in line or 'pipeline' in line) and any(s in line for s in ('failed','error','could not')):
             return 'Ошибка шейдера. Проверьте ZIP в F8 и отключите конфликтующие паки.'
         if 'failed to reload' in line or 'resource reload failed' in line:

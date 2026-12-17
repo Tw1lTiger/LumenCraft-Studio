@@ -23,6 +23,7 @@ def run():
         data=nbt.load(copy/'players/data'/owner.name)
         assert list(data['Rotation'])==[-90.,10.] and list(data['Pos'])==[-8.,2.38,26.]
         assert data['Dimension']=='minecraft:the_end' and data['playerGameType']==3
+        assert 'post_effects' not in data
         assert owner.read_bytes()==before and not (copy/'resources.zip').exists()
     log='Reloading ResourceManager: vanilla, file/Scene.zip\nLightTest joined the game\n'
     assert 'пройдена' not in playtest.diagnose(log,0)
