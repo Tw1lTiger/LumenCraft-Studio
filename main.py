@@ -20,6 +20,8 @@ from mapview import Region
 from viewport import View
 from director import Director
 import sequence
+import playtest
+from tempfile import TemporaryDirectory
 
 ROOT = Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent
 STORAGE=Path(os.getenv('LOCALAPPDATA',Path.home()))/'LumenCraft'
@@ -61,6 +63,7 @@ class ExportJob(QThread):
         self.result=None
         self.last=-1
         try:
+            if hasattr(self,'sandbox'):playtest.prepare(self.sandbox,self.project,self.report)
             if self.path.exists():
                 backup=self.path.with_suffix('.zip.bak')
                 if backup.is_symlink():raise ValueError('Резервная копия — символическая ссылка')
@@ -244,7 +247,11 @@ class Studio(QMainWindow,Director):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.9.0 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   1.0 RC1 · Java 26.4')
+        self.preview_process=None
+        self.preview_timer=QTimer(self)
+        self.preview_timer.timeout.connect(self.check_preview)
+        QShortcut('F9',self,activated=self.play_test)
         self.previous=None
         self.panel_left=False
         self.render=None
@@ -267,6 +274,8 @@ class Studio(QMainWindow,Director):
                      ('Недавние проекты…',self.open_recent),('Восстановить автосохранение…',self.recover),
                      ('Перечитать мир',self.reload_world),
                      ('Локации и ресурс-паки…',self.assembly),
+                     ('Проверить в Minecraft · F9',self.play_test),
+                     ('Журнал проверки Minecraft',self.preview_log),
                      ('Установить ZIP в профиль…',self.install_pack),
                      ('Копия мира с resources.zip…',self.copy_world),
                      ('Сохранить',self.save),('Сохранить как…',lambda:self.save(True)),('Собрать ZIP…',self.export)]),
@@ -943,6 +952,9 @@ class Studio(QMainWindow,Director):
         return not self.dirty or QMessageBox.question(self,'Проект','Отбросить несохранённые изменения?')==QMessageBox.Yes
 
     def closeEvent(self,e):
+        if self.preview_process is not None:
+            self.notify('Сначала закройте тестовое окно Minecraft.')
+            return e.ignore()
         if self.render:
             self.render.requestInterruption()
             self.notify('Отмена запекания… Закройте окно после завершения.')
@@ -1788,7 +1800,51 @@ class Studio(QMainWindow,Director):
             self.build_pack(dest/'resources.zip')
         except Exception as exc:self.error(exc)
 
-    def build_pack(self,path):
+    def play_test(self):
+        if not self.ready() or self.render:return
+        if self.preview_process is not None:return self.notify('Тест Minecraft уже запущен.')
+        try:
+            args=playtest.runtime()
+            sandbox=TemporaryDirectory(prefix='LumenCraft-',ignore_cleanup_errors=True)
+            root=Path(sandbox.name)
+            packs=root/'resourcepacks'
+            packs.mkdir()
+            try:
+                if not self.build_pack(packs/'Scene.zip',root):return
+                self.preview_process=playtest.launch(root,args)
+                self.sandbox=sandbox
+            finally:
+                if self.preview_process is None:sandbox.cleanup()
+            self.preview_status=''
+            self.preview_timer.start(1200)
+            self.notify('Minecraft 26.4 · запуск на временной копии мира…')
+        except Exception as exc:self.error(exc)
+
+    def check_preview(self):
+        code=self.preview_process.poll()
+        log=Path(self.sandbox.name)/'run.log'
+        try:
+            text=log.read_text('utf8',errors='replace')
+            status=playtest.diagnose(text,code)
+            if status!=self.preview_status or code is not None:
+                self.preview_status=status
+                self.notify(status)
+                STORAGE.mkdir(exist_ok=True,parents=True)
+                (STORAGE/'minecraft.log').write_text(status+'\n\n'+text,'utf8')
+        except OSError as exc:self.notify(str(exc))
+        if code is not None:
+            self.preview_timer.stop()
+            self.preview_process=None
+            self.sandbox.cleanup()
+            QMessageBox.information(self,'Minecraft 26.4',self.preview_status+'\nФайл → Журнал проверки Minecraft')
+
+    def preview_log(self):
+        path=STORAGE/'minecraft.log'
+        if not path.exists():return self.notify('Сначала запустите проверку через F9.')
+        try:os.startfile(path)
+        except OSError as exc:self.error(exc)
+
+    def build_pack(self,path,sandbox=None):
         solo=[r['title'] for r in lighting.locations(self.p) if r.get('solo') is not None]
         if solo and QMessageBox.question(self,'Соло','Будет экспортирован только изолированный слой в локациях: '
                 +', '.join(solo)+'. Продолжить?')!=QMessageBox.Yes:return
@@ -1803,19 +1859,25 @@ class Studio(QMainWindow,Director):
         dialog.setMinimumDuration(0)
         dialog.setWindowTitle('LumenCraft Studio')
         job=ExportJob(self)
+        if sandbox:
+            dialog.setLabelText('Копирование мира и сборка тестового ZIP…')
+            job.sandbox=sandbox
         job.project,job.jar,job.path=deepcopy(self.p),self.jar,path
         job.fast=self.fast_zip.isChecked() and lighting.can_interpolate(self.p)
         job.progress.connect(dialog.setValue)
         job.finished.connect(dialog.accept)
         dialog.canceled.connect(job.requestInterruption)
         job.start()
-        if not dialog.exec():job.requestInterruption()
+        accepted=dialog.exec()
+        if not accepted:job.requestInterruption()
         job.wait()
         dialog.deleteLater()
         job.deleteLater()
         if isinstance(job.result,InterruptedError):return self.notify('Сборка отменена')
         if job.result:return self.error(job.result)
+        if sandbox and not accepted:return
         self.notify(('Приоритет FPS' if job.fast else 'Баланс')+' · Собран ресурс-пак: '+str(path))
+        return True
 
     def export(self):
         if not self.p:return

@@ -339,7 +339,7 @@ vec4 lcRead(int i,int k){
             name=f'lcTrack{area}_{i}'
             tracks[i]=name
             functions.append(sequence.function(name,lamp['keys'],vec))
-            if stage!='fsh':animated.append(f'case {start+i}:return {name}();')
+            if not stage:animated.append(f'case {start+i}:return {name}();')
         shafts=beams(records(data)[:count],row,atlas,tracks)
         if atlas and stage!='fsh':compact_bake(row,data,atlas,probes,faces)
         table=records(data)
@@ -349,6 +349,9 @@ vec4 lcRead(int i,int k){
             table=table[count:]
             count=0
         values.extend(vec(v) for v in table.reshape(-1,4))
+        if stage=='vsh':
+            # Evaluate tracks inside lcLoad instead of dispatching a second switch.
+            for i,name in tracks.items():values[(start+i)*STRIDE+2]=name+'()'
         origin='ivec3('+','.join(str(int(x)) for x in row['bounds'][:3])+')'
         size=vec(data['lcSize'])
         cases.append(f'''    {{
@@ -371,9 +374,8 @@ vec4 lcRead(int i,int k){
         table=',\n'.join(values or ['vec4(0.)'])
         src=f'const vec4 lcTable[{max(1,len(values))}]=vec4[]({table});\n'
         src+='vec4 lcRead(int i,int k){return lcTable[i*7+k];}\n'
-    src+='#ifndef LC_GAME\nconst float lcTime=0.;const vec2 lcScreen=vec2(1920.,1080.);\n#endif\n'
-    src+='#define LC_COMPACT\n'
-    src+=''.join(functions)
+    globals_='#ifndef LC_GAME\nconst float lcTime=0.;const vec2 lcScreen=vec2(1920.,1080.);\n#endif\n'
+    src=globals_+'#define LC_COMPACT\n'+''.join(functions)+src
     if animated:
         src+='#define LC_TRACKS\nvec4 lcAnimate(int i,vec4 c){switch(i){'+''.join(animated)+'default:return c;}}\n'
     def lookup(name,rows):

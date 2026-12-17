@@ -66,5 +66,6 @@ def function(name,keys,vec):
     lines=[f'vec4 {name}(){{float t=mod(lcTime*10.,{PERIOD}.);',
            f'if(t<{keys[0][0]}.)t+={PERIOD}.;']
     for start,end,a,b in segments(keys):
-        lines.append(f'if(t<{end}.)return mix({vec(a)},{vec(b)},(t-{start}.)/{end-start}.);')
+        value=vec(a) if a==b else f'mix({vec(a)},{vec(b)},(t-{start}.)/{end-start}.)'
+        lines.append(f'if(t<{end}.)return {value};')
     return '\n'.join(lines)+f'\nreturn {vec(b)};}}\n'
