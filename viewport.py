@@ -24,7 +24,7 @@ void main(){
     p=xyz;tex=uv;objectId=int(id);
     gl_Position=vp*vec4(p,1.);
 }'''
-FS='''#version 330
+FS_TEMPLATE='''#version 330
 uniform sampler2DArray tiles;
 uniform sampler2DArray emission;
 uniform bool hasEmission;
@@ -37,7 +37,7 @@ in vec3 p;
 in vec3 tex;
 flat in int objectId;
 out vec4 frag;
-'''+lighting.shader()+'''
+/*LIGHTING*/
 void main(){
     if(p.y>cut)discard;
     vec4 t=texture(tiles,tex);
@@ -55,11 +55,44 @@ void main(){
 }'''
 
 
+FS=FS_TEMPLATE.replace('/*LIGHTING*/',lighting.shader())
+
+
+def game_program(ctx,project,fast):
+    vertex,fragment,focus=lighting.game_sources(project,fast)
+    origin='ivec3('+','.join(map(str,project['bounds'][:3]))+')'
+    header='''#version 330
+#extension GL_ARB_separate_shader_objects : require
+#define LC_GAME
+uniform float lcTime;
+uniform vec2 lcScreen;
+'''
+    vs=VS
+    if vertex:
+        vs=vs.replace('#version 330',header+'uniform vec3 eye;\n'+vertex)
+        vs=vs.replace('    gl_Position=',f'''
+    lcAdditive=vec4(0.);
+    lcVolume=vec4(0.);
+    lcMultiplier=lcShade(vec3(1.),p,eye,{origin});
+    gl_Position=''')
+    fs=FS_TEMPLATE.replace('#version 330',header)
+    if focus:
+        # Editor tiles are layers, while vanilla samples a single atlas.
+        focus=focus.replace('lcPosition-CameraOffset','p').replace('CameraBlockPos',origin)
+        focus=focus.replace('length(lcPosition)','length(p-eye)').replace('texCoord0','tex.xy')
+        focus=focus.replace('textureSize(Sampler0,0)','textureSize(tiles,0).xy')
+        focus=focus.replace('textureGrad(Sampler0,coord,','textureGrad(tiles,vec3(coord,tex.z),')
+        fs=fs.replace('texture(tiles,tex)','lcMaterial(texture(tiles,tex))')
+    fs=fs.replace('/*LIGHTING*/',fragment+focus).replace('lcShade(base,p,eye)',f'lcShade(base,p,eye,{origin})')
+    return ctx.program(vertex_shader=vs,fragment_shader=fs),bool(vertex)
+
+
 def unit(v):return v/max(1.e-8,np.linalg.norm(v))
 
 
 class View(QOpenGLWidget):
     metrics=Signal(str)
+    preview_mode=Signal(str)
     lightPicked=Signal(int)
     transformed=Signal()
     committed=Signal(object)
@@ -92,6 +125,15 @@ class View(QOpenGLWidget):
         self.orbit=None
         self.split=0
         self.surface_preview=None
+        self.game=False
+        self.fast=True
+        self.game_key=None
+        self.game_objects=[]
+        self.game_error=''
+        self.game_fast=False
+        self.settle=QTimer(self)
+        self.settle.setSingleShot(True)
+        self.settle.timeout.connect(self.update)
         self.measure=False
         self.prepass=True
         self.frame_start=time.perf_counter()
@@ -134,7 +176,37 @@ class View(QOpenGLWidget):
         self.cut=1000
         self.update()
 
+    def release_game(self):
+        for obj in reversed(self.game_objects):
+            if obj is not None:obj.release()
+        self.game_objects=[]
+        self.game_key=None
+        self.game_error=''
+
+    def prepare_game(self,project):
+        # Moving the camera never recompiles a shader. Bakes are replaced as a unit.
+        key=(self.fast,project['bounds'][:3],repr([
+            ({k:v for k,v in r.items() if k not in ('camera','cameras','bake')},id(r['bake']))
+            for r in lighting.locations(project)]))
+        if key==self.game_key:return self.game_objects
+        self.release_game()
+        try:
+            prog,self.game_fast=game_program(self.ctx,project,self.fast)
+            self.game_objects.append(prog)
+            layout=[(self.buffer,'3f 3f 1f','xyz','uv','id')]
+            for order in (self.order,self.reverse_order,self.blend_order):
+                self.game_objects.append(self.ctx.vertex_array(prog,layout,order) if order is not None else None)
+            prog['emission'].value=5
+            prog['hasEmission'].value=False
+        except Exception as exc:
+            self.release_game()
+            self.game_error=str(exc)
+            self.notice.emit('Ошибка предпросмотра ZIP: '+str(exc))
+        self.game_key=key
+        return self.game_objects
+
     def upload(self):
+        self.release_game()
         mesh,images=self.data[:2]
         if self.vao:
             for obj in (self.vao,self.reverse_vao,self.order,self.reverse_order,
@@ -231,11 +303,21 @@ class View(QOpenGLWidget):
         if self.pending:self.upload()
         if not self.vao:return
         self.face_camera()
-        lens=self.lit and (self.project['bloom'] or self.project['aperture'])
+        project=self.project if self.surface_preview is None else dict(self.project,surfaces=self.surface_preview)
+        game=None
+        if self.game and self.lit:
+            if self.settle.isActive() or self.handles.drag:
+                self.preview_mode.emit('Правка · F8')
+            else:
+                game=self.prepare_game(project)
+                if not game:
+                    self.preview_mode.emit('Ошибка ZIP · F8')
+                    return
+                self.preview_mode.emit('Minecraft · FPS · F8' if self.game_fast else 'Minecraft · Баланс · F8')
+        lens=not game and self.lit and (self.project['bloom'] or self.project['aperture'])
         if lens:self.lens.begin(ctx.viewport[2:])
         ctx.clear(*lighting.rgb(self.project['sky']),alpha=1.)
         prog=self.program
-        project=self.project if self.surface_preview is None else dict(self.project,surfaces=self.surface_preview)
         n,data=lighting.params(project)
         if self.adaptive.isActive() or self.handles.drag:
             data['lcFx'][0]=min(8,data['lcFx'][0])
@@ -286,8 +368,13 @@ class View(QOpenGLWidget):
             self.lights.write(payload)
             self.previous_records=payload
         self.lights.use(1)
+        vao,reverse,blend=self.vao,self.reverse_vao,self.blend_vao
+        if game:
+            prog,vao,reverse,blend=game
+            if 'lcTime' in prog:prog['lcTime'].value=time.monotonic()%1200
+            if 'lcScreen' in prog:prog['lcScreen'].value=(self.width()*d,self.height()*d)
         prog['vp'].write(self.matrix().T.astype('f4').tobytes())
-        prog['eye'].value=tuple(self.project['camera'][:3])
+        if 'eye' in prog:prog['eye'].value=tuple(self.project['camera'][:3])
         prog['selected'].value=self.selected
         prog['lit'].value=int(self.lit)
         prog['splitAt'].value=self.split*self.width()*d/100
@@ -297,14 +384,14 @@ class View(QOpenGLWidget):
         # Resolve the nearest non-transparent texel before evaluating the light loop.
         if self.opaque_count and self.prepass and self.lit and n>=4:
             prog['lit'].value=0
-            self.vao.render()
+            vao.render()
             prog['lit'].value=1
             ctx.depth_func='=='
             # With equal depth the last triangle wins; preserve first-hit ordering.
-            try:self.reverse_vao.render()
+            try:reverse.render()
             finally:ctx.depth_func='<'
-        elif self.opaque_count:self.vao.render()
-        if self.blend_vao:
+        elif self.opaque_count:vao.render()
+        if blend:
             eye=tuple(self.project['camera'][:3])
             if self.sorted_eye!=eye:
                 distances=((self.blend_centers-eye)**2).sum(axis=1)
@@ -312,7 +399,7 @@ class View(QOpenGLWidget):
                 self.sorted_eye=eye
             ctx.enable(gl.BLEND)
             ctx.blend_func=gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA
-            try:self.blend_vao.render()
+            try:blend.render()
             finally:ctx.disable(gl.BLEND)
         if lens:self.lens.finish(fbo,self.project,self.split)
         now=time.perf_counter()
@@ -320,7 +407,8 @@ class View(QOpenGLWidget):
         self.frames+=1
         if elapsed>=.75:
             if self.measure:
-                self.metrics.emit(f' {self.frames/elapsed:.1f} FPS  ·  {1000*elapsed/self.frames:.1f} мс  ·  {int(data["lcFx"][0])} шагов ')
+                mode=('ZIP: FPS' if self.game_fast else 'ZIP: Баланс') if game else f'{int(data["lcFx"][0])} шагов'
+                self.metrics.emit(f' {self.frames/elapsed:.1f} FPS  ·  {1000*elapsed/self.frames:.1f} мс  ·  {mode} ')
             self.frame_start=now
             self.frames=0
 

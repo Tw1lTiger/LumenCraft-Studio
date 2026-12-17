@@ -56,6 +56,13 @@ def run():
         assert rows==[lighting.location(p)]
         shaded=sample(ctx,dict(p,**rows[0]),camera)
     assert shaded[0]+12<bright[0],(bright,shaded)
+    second=lighting.location(p)
+    second['bounds']=[v+200 for v in p['bounds']]
+    second['bake']=dict(p['bake'],signature=bake.signature(second))
+    assert bake.active(second)
+    assert sample(ctx,dict(p,locations=[second]),second['bounds'][:3])==shaded
+    lamp['scatter']=.93
+    assert bake.active(p)
     p['exposure']=.25
     assert bake.active(p)
     lamp['pos'][1]+=.5

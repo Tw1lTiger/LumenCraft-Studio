@@ -29,7 +29,7 @@ float lcWindow(vec3 v,vec3 axis,vec3 u,vec2 extent,float legacyAspect,vec4 frame
 }
 // Clip the view segment to the light's depth first. The nearest point on
 // the projected axis remains visible even for sub-block shafts between vertices.
-float lcShaft(vec3 o,vec3 dir,float endRay,vec3 axis,float reach,float radius,float slope,float blend){
+float lcShaft(vec3 o,vec3 dir,float endRay,vec3 axis,float reach,float radius,float slope,float blend,float scatter){
     float z=dot(o,axis),dz=dot(dir,axis);
     vec2 t=(vec2(0.,reach)-z)/(abs(dz)<.00001?.00001:dz);
     float lo=max(0.,min(t.x,t.y)),hi=min(endRay,max(t.x,t.y));
@@ -42,9 +42,11 @@ float lcShaft(vec3 o,vec3 dir,float endRay,vec3 axis,float reach,float radius,fl
     float r=length(o+dir*mid-axis*depth)/width;
     if(r>=1.)return 0.;
     float edge=1.-smoothstep(1.-max(.001,blend),1.,r);
-    float core=1.-smoothstep(.025,.24,r);
-    float span=min(hi,mid+width)-max(lo,mid-width);
-    return edge*(.12+.82*core)*(1.-smoothstep(0.,radius,depth))*smoothstep(0.,width,span);
+    float core=exp(-r*r/mix(.006,.12,scatter));
+    float chord=width*sqrt(max(0.,1.-r*r)/max(.001,vv));
+    float span=min(hi,mid+chord)-max(lo,mid-chord);
+    float density=mix(.045,.28,scatter)+core*mix(.95,.58,scatter);
+    return edge*density*(1.-smoothstep(0.,radius,depth))*(1.-exp(-2.*span/width));
 }
 float lcShaftWindow(vec3 o,vec3 dir,float endRay,vec3 axis,vec3 right,vec2 extent,float reach,float radius,vec4 frame){
     mat3 basis=transpose(mat3(right,cross(right,axis),axis));
@@ -56,14 +58,17 @@ float lcShaftWindow(vec3 o,vec3 dir,float endRay,vec3 axis,vec3 right,vec2 exten
     float hi=min(endRay,min(farT.x,min(farT.y,farT.z)));
     if(hi<=lo)return 0.;
     vec3 h=q+v*(.5*(lo+hi));
+    float scatter=fract(frame.x)*4.;
     float bars=1.;
     if(frame.y>.5){
         float pitch=2.*extent.y/(frame.y+1.),mid=(frame.y-1.)*.5;
         float y=h.y-frame.z;
         float dy=y-(clamp(round(y/pitch+mid),0.,frame.y-1.)-mid)*pitch;
-        bars=.14+.86*smoothstep(.025,.105,min(abs(h.x),abs(dy)*.13/frame.w));
+        float penumbra=scatter*h.z*.045;
+        bars=mix(.06,.3,scatter)+(1.-mix(.06,.3,scatter))*smoothstep(.015,.07+penumbra,min(abs(h.x),abs(dy)*.13/frame.w));
     }
-    return bars*(1.-smoothstep(0.,radius,h.z))*(1.-exp(-1.6*(hi-lo)))*.72;
+    float edge=max(abs(h.x)/extent.x,abs(h.y)/extent.y);
+    return bars*(1.-smoothstep(1.-.02-.23*scatter,1.,edge))*(1.-smoothstep(0.,radius,h.z))*(1.-exp(-(1.+1.8*scatter)*(hi-lo)))*.72;
 }
 vec3 lcBounce(int base,vec3 uv,ivec3 grid){
     vec3 q=clamp(uv*vec3(grid)-.5,vec3(0.),vec3(grid)-1.);
@@ -106,7 +111,7 @@ float lcShadow(vec3 v,vec3 axis,vec3 right,vec3 up,vec2 extent,float kind,int st
         ivec2 cell=clamp(ivec2(floor(xy))+bit,ivec2(0),ivec2(res-1));
 #ifdef LC_COMPACT
         uint code=(depths[cell.y]>>(8*cell.x))&255u;
-        float hit=code==255u?512.:float(code*code)/900.;
+        float hit=code==255u?512.:exp2(float(code)/28.)-1.;
 #else
         int index=cell.y*res+cell.x;
         uint pair=lcWord(start+index/2);
@@ -141,6 +146,7 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
     vec3 ray=p-eye;
     float distanceToEye=max(length(ray),.0001);
     vec3 dir=ray/distanceToEye;
+    float finish=0.;
 #ifndef LC_VERTEX
     vec3 material=vec3(0.);
     // Probe just behind the visible face, so adjacent blocks can differ.
@@ -153,6 +159,7 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
         vec4 tint=lcRead(j,2);
         albedo*=tint.rgb;
         material=vec3(low.w,high.w,tint.a);
+        finish=lcRead(j,3).x;
         break;
     }
     float jitter=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
@@ -162,10 +169,12 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
     float jitter=.5;
 #endif
 #ifdef LC_INTERPOLATE
-    vec3 col=albedo*(lcMultiplier+material.z)+lcAdditive.rgb;
+    vec3 col=albedo*(lcMultiplier*(finish==3.?.25:1.)+material.z)+lcAdditive.rgb;
     vec4 localFog=lcVolume;
 #else
-    vec3 result=albedo*(lcEnv.x*vec3(1.,.9,.85)+material.z);
+    vec3 surfaceColor=albedo;
+    albedo*=finish==3.?.25:(finish==2.?.48:1.);
+    vec3 result=albedo*lcEnv.x*vec3(1.,.9,.85)+surfaceColor*material.z;
     if(grid.w>0.)result+=albedo*air.w*lcBounce(base,p/lcSize,ivec3(grid.xyz));
     vec3 mist=vec3(0.);
     vec4 localFog=vec4(0.);
@@ -208,7 +217,8 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
             localFog+=vec4(c.rgb,1.)*(segment*c.a*.1);
             continue;
         }
-        int offset=base+int(tuning.x);
+        // Shadow offsets are absolute; base indexes the separate bounce table.
+        int offset=int(tuning.x);
         float diag=length(lcSize);
         vec3 shadowVec=a.w==4.?p-.5*lcSize+axis*diag:v;
         vec2 shadowSize=a.w==4.?vec2(diag):extent*1.13;
@@ -257,7 +267,9 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
             vec3 toward=a.w==4.?-axis:-v/max(.001,length(v));
             vec3 halfDir=(toward-dir)/max(.001,length(toward-dir));
             float shine=pow(max(0.,dot(halfDir,normal)),mix(160.,3.,sqrt(material.x)));
-            result+=power*shine*material.y*visibility*focus*falloff*max(0.,dot(normal,toward));
+            float rim=pow(1.-clamp(dot(normal,-dir),0.,1.),5.);
+            vec3 reflection=finish==2.?mix(surfaceColor,vec3(1.),rim):vec3(finish==1.?.35+2.*rim:1.);
+            result+=reflection*power*shine*material.y*visibility*focus*falloff*max(0.,dot(normal,toward));
         }
         result+=power*glow*tuning.w*(a.w==3. ? albedo*.65+.08 : vec3(.75));
 #endif
@@ -300,7 +312,7 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
                 float depth=a.w==2. && !legacy?abs(dot(samplePos,axis)):length(samplePos);
                 sum+=m*(1.-smoothstep(0.,radius,depth));
             }
-            float beam=a.w==1.?lcShaft(eye-a.xyz,dir,distanceToEye,axis,radius,radius,width,tuning.z):
+            float beam=a.w==1.?lcShaft(eye-a.xyz,dir,distanceToEye,axis,radius,radius,width,tuning.z,frame.x):
                 lcShaftWindow(eye-a.xyz,dir,distanceToEye,axis,right,extent,radius,radius,frame);
             shafts+=power*shape.y*beam*smoothstep(0.,.08,sum*dt);
         }

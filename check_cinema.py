@@ -78,6 +78,25 @@ def run():
             p.update(aperture=16.,focus=.5)
             blurred=v.grabFramebuffer()
             assert glow!=animated and blurred!=glow
+            studio.fast_zip.setChecked(True)
+            studio.game_button.click()
+            fast=v.grabFramebuffer()
+            assert v.game and v.game_fast and not v.game_error,v.game_error
+            shader=v.game_objects[0]
+            p['camera'][3]+=1
+            v.grabFramebuffer()
+            assert shader is v.game_objects[0]
+            p['camera'][3]-=1
+            studio.fast_zip.setChecked(False)
+            v.grabFramebuffer()
+            assert not v.game_fast and not v.game_error,v.game_error
+            studio.fast_zip.setChecked(True)
+            assert v.grabFramebuffer()==fast
+            p['exposure']=-3.
+            assert v.grabFramebuffer()!=fast
+            p['exposure']=0.
+            studio.game_button.click()
+            assert not v.game
             p.update(bloom=0.,aperture=0.)
             assert animated==v.grabFramebuffer()
         assert v.ctx.error=='GL_NO_ERROR'
@@ -101,6 +120,12 @@ def run():
         assert not p['surfaces']
         studio.redo()
         assert key in p['surfaces']
+        studio.game_button.click()
+        for name,(glow,shine,roughness) in lighting.FINISHES.items():
+            p['surfaces'][key].update(finish=name,glow=glow,shine=shine,roughness=roughness)
+            v.grabFramebuffer()
+            assert not v.game_error and v.game_fast==bool(not shine),v.game_error
+        assert v.ctx.error=='GL_NO_ERROR'
         print('PASS: Text Display, tree, water, glass, materials, history, optics, ZIP and shaders')
         application.exit(0)
     except Exception:

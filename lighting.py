@@ -21,10 +21,11 @@ MIN_SIZE,MAX_SIZE=.0005,32.
 ENV=dict(bloom=0.,threshold=.8,focus=4.,aperture=0.,
          exposure=0.,contrast=1.,saturation=1.,warmth=0.,fog_start=.4,fog_end=192.,
          fog_height=128.,bounce=1.,steps=16,dust=0.,grain=0.,vignette=0.)
-EXTRA=dict(softness=.5,blend=.55,pulse=0.,speed=1.,emission=1.,spill=1.,falloff=1.,two_sided=False)
+EXTRA=dict(softness=.5,blend=.55,pulse=0.,speed=1.,emission=1.,spill=1.,falloff=1.,two_sided=False,scatter=.35)
 LOCATION_KEYS=('bounds','ambient','haze','fog','sky','lights','camera','title','bake','cameras','dimension','surfaces',*ENV)
 STRIDE=7
 WINDOW=dict(bars=True,bar_y=0.,bar_height=.13,bar_count=1)
+FINISHES={'Обычный':(0.,0.,.5),'Стекло':(0.,1.2,.08),'Металл':(0.,1.5,.28),'Экран':(1.4,0.,.4)}
 
 
 def location(p):
@@ -73,6 +74,7 @@ def validate_location(p):
         if not isinstance(key,str) or not isinstance(surface,dict) or not isinstance(surface.get('name'),str):
             raise ValueError('Некорректный материал')
         rgb(surface['tint'])
+        if surface.get('finish','Обычный') not in FINISHES:raise ValueError('Неизвестное покрытие')
         for param,maximum in [('glow',8),('shine',2),('roughness',1)]:
             if type(surface[param]) not in (int,float) or not 0<=surface[param]<=maximum:
                 raise ValueError('Некорректный параметр материала')
@@ -97,6 +99,7 @@ def validate_location(p):
                 or not np.isfinite(l['anchor_center']).all()):
             raise ValueError('Некорректная привязка источника')
         for k,v in EXTRA.items():l.setdefault(k,v)
+        if not 0<=l['scatter']<=1:raise ValueError('Рассеивание вне диапазона')
         if l['kind']==2:
             for k,v in WINDOW.items():l.setdefault(k,v)
             if (not .001<=l['bar_height']<=64 or not -32<=l['bar_y']<=32
@@ -176,8 +179,9 @@ def params(p):
         data['lcB'][i]=[*target,l['radius']]
         data['lcC'][i]=[*rgb(l['color']),l['power']]
         data['lcD'][i]=[l['width'],l['volume'],l.get('roll',0.),l.get('height',1.)]
-        data['lcE'][i]=[l.get('legacy',False),l.get('bar_count',1) if l.get('bars') else 0,
+        data['lcE'][i]=[l.get('scatter',.35) if l['kind']==1 else l.get('legacy',False),l.get('bar_count',1) if l.get('bars') else 0,
                         l.get('bar_y',0.),l.get('bar_height',.13)]
+        if l['kind']==2:data['lcE'][i,0]+=l.get('scatter',.35)*.25
         data['lcF'][i]=[offset,l['softness'],l['blend'],l['emission']]
         data['lcG'][i]=[l['pulse'],l['speed'],l['spill'],l['falloff']*(-1 if l['two_sided'] else 1)]
         if atlas and l['kind']<6:offset+=atlas['resolution']**2//2*(1 if l['kind'] in (2,4) else 6)
@@ -185,6 +189,7 @@ def params(p):
         data['lcA'][i]=[*s['box'][:3],s['roughness']]
         data['lcB'][i]=[*s['box'][3:],s['shine']]
         data['lcC'][i]=[*rgb(s['tint']),s['glow']]
+        data['lcD'][i,0]=list(FINISHES).index(s.get('finish','Обычный'))
     if not all(np.isfinite(v).all() for v in data.values()):raise ValueError('Некорректные параметры света')
     return len(active),data
 
@@ -204,13 +209,19 @@ def compact_bake(row,data,atlas,probes,faces):
     rgb=((cells[...,None] >> np.array([0,8,16],dtype='u4')) & 255).astype(float)**2
     size=[min(4,d) for d in grid]
     for axis,count in enumerate(size):
-        rgb=np.stack([part.mean(axis=axis) for part in np.array_split(rgb,count,axis)],axis=axis)
+        # Integrate equal spatial intervals, including fractional boundary cells.
+        d=grid[axis]
+        edges=np.arange(count+1)*d/count
+        x=np.arange(d)
+        weights=np.diff(np.clip(edges[:,None]-x,0,1),axis=0)*count/d
+        rgb=np.moveaxis(np.tensordot(weights,rgb,axes=([1],[axis])),0,axis)
     probes.extend(int(r)+256*int(g)+65536*int(b) for r,g,b in np.rint(np.sqrt(rgb)).reshape(-1,3))
     data['lcGrid']=[*size,4]
     # Each cube face fits in four uints. Nonlinear depth preserves near detail.
     depth=words[start:].astype('<u4').view('<u2').reshape(-1,4,n//4,4,n//4)
     distance=np.quantile(depth,.5,axis=(2,4))/128.
-    packed=np.minimum(255,np.rint(np.sqrt(distance)*30)).astype('u4')
+    # Reserve 255 for open sky; sqrt alone previously lost every blocker past 72 m.
+    packed=np.where(distance>=511,255,np.minimum(254,np.rint(np.log2(1+distance)*28))).astype('u4')
     cursor=0
     for i,l in enumerate(l for l in row['lights'] if l['enabled']):
         if l['kind']>=6:continue
@@ -282,10 +293,10 @@ vec4 lcRead(int i,int k){
             o=f'eye+delta-{vec(a[:3])}'
             args=f'{o},dir,dist,{vec(axis)}'
             if a[3]==1:
-                value=f'lcShaft({args},{reach:.6f},{b[3]:.6f},{shape[0]:.6f},{tuning[2]:.6f})'
+                value=f'lcShaft({args},{reach:.6f},{b[3]:.6f},{shape[0]:.6f},{tuning[2]:.6f},{frame[0]:.6f})'
             else:
                 right=f'lcRight({vec(axis)},{shape[2]:.6f})'
-                extent=vec([shape[0],shape[0]/1.12 if frame[0] else shape[3]])
+                extent=vec([shape[0],shape[0]/1.12 if frame[0]>.5 else shape[3]])
                 value=f'lcShaftWindow({args},{right},{extent},{reach:.6f},{b[3]:.6f},{vec(frame)})'
             power=vec(c[:3]*c[3]*shape[1])
             if anim[0]>0:power+=f'*(1.-{anim[0]:.6f}*(.5+.5*cos(6.2831853*lcTime*{anim[1]:.6f})))'
@@ -402,16 +413,37 @@ def can_interpolate(p):
     return not any(s['shine'] for r in locations(p) for s in r['surfaces'].values())
 
 
-def export(p,jar,dest,progress=lambda value:None,fast=False):
-    progress(0)
+def game_sources(p,fast):
     if len({row['dimension'] for row in locations(p)})>1:
         raise ValueError('Соберите измерения отдельно: шейдер различает области только по координатам.')
-    # No project strings or file paths are injected into shader source.
-    rows=locations(p)
     fast=fast and can_interpolate(p)
     code=shader(p,'fsh' if fast else '')
     vertex_code=shader(p,'vsh') if fast else ''
     focus='' if fast else surface_focus(p)
+    return vertex_code,code,focus
+
+
+def budget(p,fast):
+    rows=locations(p)
+    vertex,fragment,focus=game_sources(p,fast)
+    counts=[sum(l['enabled'] for l in r['lights']) for r in rows]
+    beams=fragment.count('*lcShaft(')+fragment.count('*lcShaftWindow(')
+    size=len(vertex)+len(fragment)+len(focus)
+    warnings=[]
+    if size>128*1024:warnings.append('Большой шейдер: разделите локации на несколько ZIP.')
+    if beams>24:warnings.append('Много лучей: уменьшите яркость ненужных до нуля.')
+    if not vertex and max(counts)>16:warnings.append('Более 16 источников на пиксель. Для режима FPS отключите блики.')
+    return [f'Максимум источников в локации: {max(counts)} · Лучей в ZIP: {beams}',
+            f'Код освещения: {size/1024:.1f} КиБ · Выборок размытия: {8 if focus else 0}'],warnings
+
+
+def export(p,jar,dest,progress=lambda value:None,fast=False):
+    progress(0)
+    rows=locations(p)
+    if sum(len(r['bake']['words'])*4 for r in rows if r['bake'])>16<<20:
+        raise ValueError('Карты запекания превышают 16 МиБ. Разделите локации на несколько ZIP.')
+    vertex_code,code,focus=game_sources(p,fast)
+    fast=bool(vertex_code)
     files={}
     # Keep editor-only maps out of the game's JSON parser.
     for i,row in enumerate(rows):
@@ -420,6 +452,7 @@ def export(p,jar,dest,progress=lambda value:None,fast=False):
             rows[i]=dict(row,bake=None,binary_bake={k:v for k,v in row['bake'].items() if k!='words'})
     files['pack.mcmeta']=json.dumps({'pack':dict(min_format=104,max_format=104,description='LumenCraft Studio | Java 26.4'),
             'lumencraft':dict(version=4,fast=fast,locations=rows)},ensure_ascii=False,allow_nan=False)
+    if len(files['pack.mcmeta'].encode())>16<<20:raise ValueError('Описание локаций превышает 16 МиБ')
     with ZipFile(jar) as client:
         ver=json.loads(client.read('version.json'))
         if ver['id']!='26.4' or ver['pack_version']['resource_major']!=104:raise ValueError('Нужна Java 26.4')

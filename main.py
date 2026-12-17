@@ -242,7 +242,7 @@ class Studio(QMainWindow):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.7.3 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   0.8.0 · Java 26.4')
         self.render=None
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
@@ -282,6 +282,9 @@ class Studio(QMainWindow):
                     ('Показать / скрыть ручки',lambda:self.visibility.click())])]:
             menu=self.menuBar().addMenu(title)
             for text,cb in actions:menu.addAction(text).triggered.connect(cb)
+            if title=='Вид':
+                self.game_action=menu.addAction('Как в Minecraft · F8')
+                self.game_action.setCheckable(True)
             if title=='Файл':
                 self.fast_zip=menu.addAction('ZIP: приоритет FPS')
                 self.fast_zip.setCheckable(True)
@@ -452,6 +455,7 @@ class Studio(QMainWindow):
         lit.setToolTip('Переключить предпросмотр освещения · L')
         lit.setCheckable(True)
         lit.setChecked(True)
+        self.lit_button=lit
         button(tools, 'Сброс вида', self.reset,'tool').setToolTip('Вернуть камеру и срез · Home')
         label(tools, 'Срез Y')
         self.cut = Track()
@@ -462,6 +466,17 @@ class Studio(QMainWindow):
         self.cutlabel=label(tools,'—','heading')
         self.cutlabel.setFixedWidth(32)
         overlay.addStretch()
+        game_row=QHBoxLayout()
+        overlay.addLayout(game_row)
+        self.game_button=button(game_row,'Как в Minecraft · F8',lambda on:self.game_action.setChecked(on),'tool')
+        self.game_button.setCheckable(True)
+        self.view.preview_mode.connect(self.game_button.setText)
+        self.game_button.setToolTip('Шейдер освещения из ZIP на геометрии редактора. Базовый свет игры может отличаться.')
+        game_row.addStretch()
+        self.game_action.toggled.connect(self.game_preview)
+        self.fast_zip.toggled.connect(self.game_preview)
+        self.view.fast=self.fast_zip.isChecked()
+        QShortcut('F8',self,activated=self.game_button.click)
         self.fps=QLabel()
         self.fps.setObjectName('hud')
         self.fps.hide()
@@ -551,7 +566,7 @@ class Studio(QMainWindow):
                                       ('bar_count','Полосы',1,32,1),('bar_y','Высота полос',-32,32,.025),
                                       ('bar_height','Толщина',.001,64,.01),
                                       ('width','Ширина',.001,32,.025),('height','Высота',.0005,32,.025),
-                                      ('volume','Яркость луча',0,5,.05)]:
+                                      ('volume','Яркость луча',0,5,.05),('scatter','Рассеивание',0,1,.01)]:
             field = spin(lo, hi, step, lambda v,key=k:self.edit(key,v))
             if k=='bar_count':field.setDecimals(0)
             if k in ('width','height'):
@@ -1188,6 +1203,7 @@ class Studio(QMainWindow):
         self.rows['width'].setVisible(directed and kind!=4)
         self.shape.setVisible(directed and kind!=4)
         self.rows['volume'].setVisible(bool(l and l['kind'] in (1,2)))
+        self.rows['scatter'].setVisible(bool(l and l['kind'] in (1,2)))
         self.captions['width'].setText('Ширина' if area else 'Раскрытие')
         self.rows['width'].setToolTip('От центра до края в блоках' if area else 'Прирост радиуса конуса на блок пути (тангенс полуугла)')
         self.rows['height'].setToolTip('От центра до края в блоках')
@@ -1232,6 +1248,7 @@ class Studio(QMainWindow):
     def changed(self):
         self.dirty = True
         self.bake_state()
+        if self.view.game and self.scrubbing:self.view.settle.start(180)
         self.view.update()
 
     def temperature(self):
@@ -1413,6 +1430,7 @@ class Studio(QMainWindow):
         note.setWordWrap(True)
         def change(k,v):
             value[k]=v
+            if self.view.game:self.view.settle.start(180)
             self.view.update()
         def pick_color():
             picker=Picker(value['tint'],dialog)
@@ -1422,12 +1440,18 @@ class Studio(QMainWindow):
         tint=button(layout,'',pick_color,'hex')
         tint.setToolTip('Оттенок поверхности')
         swatch(tint,value['tint'])
+        finish=QComboBox()
+        finish.addItems(list(lighting.FINISHES))
+        finish.setCurrentIndex(list(lighting.FINISHES).index(value.get('finish','Обычный')))
+        layout.addWidget(finish)
+        fields=[]
         for k,name,maximum in [('glow','Свечение',8),('shine','Сила блика',2),('roughness','Шероховатость',1)]:
             r=row(layout)
             label(r,name).setFixedWidth(116)
             slider=Track()
             slider.setRange(0,maximum*100)
             field=spin(0,maximum,.01,lambda v,param=k:change(param,v))
+            fields.append(field)
             field.setFixedWidth(76)
             slider.setValue(round(value[k]*100))
             field.setValue(value[k])
@@ -1435,6 +1459,11 @@ class Studio(QMainWindow):
             field.valueChanged.connect(lambda v,s=slider:s.setValue(round(v*100)))
             r.addWidget(slider,1)
             r.addWidget(field)
+        def set_finish(index):
+            name=list(lighting.FINISHES)[index]
+            change('finish',name)
+            for field,v in zip(fields,lighting.FINISHES[name]):field.setValue(v)
+        finish.activated.connect(set_finish)
         actions=QHBoxLayout()
         layout.addLayout(actions)
         button(actions,'Сбросить',lambda:dialog.done(2))
@@ -1475,6 +1504,10 @@ class Studio(QMainWindow):
             details.append('ZIP: приоритет FPS · свет по вершинам, без размытия фокуса')
         else:
             details.append('ZIP: Баланс · свет по пикселям')
+        try:
+            stats,warnings=lighting.budget(self.p,self.fast_zip.isChecked())
+            details.extend(stats+warnings)
+        except ValueError as exc:details.append(str(exc))
         if self.view.selected>=0:
             i=self.view.selected
             details.extend([objects[i][0],objects.ids[i] or 'Без UUID',objects.materials[i]])
@@ -1602,7 +1635,17 @@ class Studio(QMainWindow):
         self.view.cut = v+.001
         self.view.update()
 
+    def game_preview(self,_):
+        enabled=self.game_action.isChecked()
+        self.view.fast=self.fast_zip.isChecked()
+        self.view.game=enabled
+        self.game_button.setChecked(enabled)
+        if enabled and not self.view.lit:self.lit_button.click()
+        self.game_button.setText('Minecraft · F8' if enabled else 'Как в Minecraft · F8')
+        self.view.update()
+
     def preview(self,enabled):
+        if not enabled:self.game_action.setChecked(False)
         self.view.lit = enabled
         self.view.update()
 
@@ -1663,6 +1706,10 @@ class Studio(QMainWindow):
         except Exception as exc:self.error(exc)
 
     def build_pack(self,path):
+        try:stats,warnings=lighting.budget(self.p,self.fast_zip.isChecked())
+        except ValueError as exc:return self.error(exc)
+        if warnings and QMessageBox.question(self,'Нагрузка на видеокарту',
+                '\n'.join(stats+warnings)+'\nПродолжить сборку?')!=QMessageBox.Yes:return
         stale=[row['title'] for row in lighting.locations(self.p) if row['bake'] and not bake.active(row)]
         if stale and QMessageBox.question(self,'Обновите тени','Продолжить без запекания для: '
                 +', '.join(stale)+'?')!=QMessageBox.Yes:return

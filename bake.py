@@ -35,7 +35,7 @@ def sources(row):
 
 
 def signature(row):
-    exclude={'name','visible','linked','volume','group','locked','pulse','speed','softness','anchor','anchor_center'}
+    exclude={'name','visible','linked','volume','scatter','group','locked','pulse','speed','softness','anchor','anchor_center'}
     return digest([row['bounds'],[{k:v for k,v in l.items() if k not in exclude}
                    for l in sources(row)]])
 

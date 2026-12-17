@@ -78,6 +78,11 @@ def check_beams(ctx):
             p['steps']=16
             lamp['volume']=.7
             bright=sample(ctx,p,camera,fast)[0]
+            lamp['scatter']=0.
+            narrow=sample(ctx,p,camera,fast)
+            lamp['scatter']=1.
+            assert narrow!=sample(ctx,p,camera,fast)
+            lamp['scatter']=.35
             lamp['volume']=0.
             assert bright>sample(ctx,p,camera,fast)[0]+30
             lamp['volume']=.7
