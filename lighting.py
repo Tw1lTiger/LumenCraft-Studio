@@ -221,6 +221,26 @@ def compact_bake(row,data,atlas,probes,faces):
         cursor+=count
 
 
+def beam_reach(atlas,offset,axis,window,radius):
+    """Read blocker distance once on export, never fetch a shadow atlas per pixel."""
+    if not atlas:return radius
+    n=atlas['resolution']
+    if window:
+        # A window frame can block the centre but leave the panes open.
+        samples=[(x*n//8,y*n//8) for x in (1,3,5,7) for y in (1,3,5,7)]
+    else:
+        # Same cube face order and coordinate permutation as lcShadow.
+        k=int(np.argmax(abs(axis)))
+        offset+=(2*k+int(axis[k]<0))*n*n//2
+        samples=[tuple(min(n-1,max(0,int((axis[(k+i)%3]/abs(axis[k])+1)*n*.5))) for i in (1,2))]
+    depths=[]
+    for x,y in samples:
+        index=y*n+x
+        word=atlas['words'][offset+index//2]
+        depths.append(((word>>(16*(index%2)))&65535)/128.)
+    return min(radius,sorted(depths)[len(depths)*3//4])
+
+
 def shader(p=None,stage=''):
     camera=',ivec3 cameraBlock' if p is not None else ''
     normal='vec3(0.)' if stage=='vsh' else 'normalize(cross(dFdx(p),dFdy(p)))'
@@ -244,10 +264,35 @@ vec4 lcRead(int i,int k){
 }
 '''+SHADER+header+'''
     if(any(lessThan(p,vec3(-.001)))||any(greaterThan(p,lcSize+.001)))return albedo;
-    return lcLocal(albedo,p,eye,n,lcSize,lcEnv,lcFog,0,lcCount,lcSurfaces,0,lcGrid,lcGrade,lcAir,lcFx,vec4(0.));
+    return lcLocal(albedo,p,eye,n,lcSize,lcEnv,lcFog,0,lcCount,lcSurfaces,0,lcGrid,lcGrade,lcAir,lcFx,vec4(0.),vec3(0.));
 }
 '''
     def vec(v):return f'vec{len(v)}('+','.join(f'{t:.7f}' for t in v)+')'
+    def beams(table,row,atlas):
+        lines=['vec3 shafts=vec3(0.);']
+        if stage=='vsh' or not row['steps']:return lines[0]
+        for a,b,c,shape,frame,tuning,anim in table:
+            if a[3] not in (1,2) or shape[1]<=0 or c[3]<=0:continue
+            axis=b[:3].astype(float)-a[:3]
+            length=np.linalg.norm(axis)
+            if length<.00001:continue
+            axis/=length
+            reach=beam_reach(atlas,int(tuning[0]),axis,a[3]==2,max(.01,b[3]))
+            if reach<.001:continue
+            o=f'eye+delta-{vec(a[:3])}'
+            args=f'{o},dir,dist,{vec(axis)}'
+            if a[3]==1:
+                value=f'lcShaft({args},{reach:.6f},{b[3]:.6f},{shape[0]:.6f},{tuning[2]:.6f})'
+            else:
+                right=f'lcRight({vec(axis)},{shape[2]:.6f})'
+                extent=vec([shape[0],shape[0]/1.12 if frame[0] else shape[3]])
+                value=f'lcShaftWindow({args},{right},{extent},{reach:.6f},{b[3]:.6f},{vec(frame)})'
+            power=vec(c[:3]*c[3]*shape[1])
+            if anim[0]>0:power+=f'*(1.-{anim[0]:.6f}*(.5+.5*cos(6.2831853*lcTime*{anim[1]:.6f})))'
+            lines.append(f'shafts+={power}*{value};')
+        if len(lines)>1:
+            lines.insert(0,'float dist=max(.0001,length(p-eye));vec3 dir=(p-eye)/dist;')
+        return '\n            '.join(lines)
     # Subtract block coordinates as integers before converting to local floats.
     # This keeps distant locations precise regardless of the active editor tab.
     values=[]
@@ -259,8 +304,9 @@ vec4 lcRead(int i,int k){
         start=len(values)//STRIDE
         base=len(probes)
         atlas=bake.active(row)
+        # Read the original offsets before compact_bake remaps them.
+        shafts=beams(records(data)[:count],row,atlas)
         if atlas and stage!='fsh':compact_bake(row,data,atlas,probes,faces)
-        data['lcFx'][0]=min(3,data['lcFx'][0])
         table=records(data)
         if stage=='vsh':
             table=table[:count]
@@ -272,8 +318,10 @@ vec4 lcRead(int i,int k){
         size=vec(data['lcSize'])
         cases.append(f'''    {{
         vec3 delta=vec3(cameraBlock-{origin}),localPos=p+delta;
-        if(all(greaterThanEqual(localPos,vec3(-.001))) && all(lessThanEqual(localPos,{size}+.001)))
-            return lcLocal(albedo,localPos,eye+delta,n,{size},{vec(data["lcEnv"])},{vec(data["lcFog"])},{start},{start+count},{len(row['surfaces'])},{base},{vec(data["lcGrid"])},{vec(data["lcGrade"])},{vec(data["lcAir"])},{vec(data["lcFx"])},{vec(data["lcLens"])});
+        if(all(greaterThanEqual(localPos,vec3(-.001))) && all(lessThanEqual(localPos,{size}+.001))){{
+            {shafts}
+            return lcLocal(albedo,localPos,eye+delta,n,{size},{vec(data["lcEnv"])},{vec(data["lcFog"])},{start},{start+count},{len(row['surfaces'])},{base},{vec(data["lcGrid"])},{vec(data["lcGrade"])},{vec(data["lcAir"])},{vec(data["lcFx"])},{vec(data["lcLens"])},shafts);
+        }}
     }}
 ''')
     if stage=='vsh':

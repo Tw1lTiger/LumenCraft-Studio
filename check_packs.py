@@ -35,10 +35,19 @@ vec3 unpackPosition(''')
             program.release()
 
 
-def sample(ctx,p,camera):
+def sample(ctx,p,camera,interpolate=False):
+    # Neutral vertex illumination isolates the fast pack's pixel contribution.
+    outputs='' if not interpolate else '''
+        layout(location=9) out vec3 lcMultiplier;
+        layout(location=10) out vec4 lcAdditive;
+        layout(location=11) out vec4 lcVolume;
+        void neutral(){lcMultiplier=vec3(0.);lcAdditive=vec4(0.);lcVolume=vec4(0.);}
+    '''
     program=ctx.program(vertex_shader='''#version 330
-        void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}''',
-        fragment_shader='#version 330\n'+lighting.shader(p)+'''
+        #extension GL_ARB_separate_shader_objects : require
+        '''+outputs+'void main(){'+('neutral();' if interpolate else '')+'''
+        gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}''',
+        fragment_shader='#version 330\n#extension GL_ARB_separate_shader_objects : require\n'+lighting.shader(p,'fsh' if interpolate else '')+'''
         uniform ivec3 camera;
         out vec4 frag;
         void main(){
@@ -57,9 +66,33 @@ def sample(ctx,p,camera):
     return pixel
 
 
+def check_beams(ctx):
+    p=lighting.project(world.SAMPLE,world.BOUNDS)
+    p.update(ambient=0.,haze=0.)
+    camera=p['bounds'][:3]
+    for kind in (1,2):
+        lamp=lighting.light(kind,[.025,.4,.5],[.025,0,.5],width=.09,radius=.9)
+        lamp.update(spill=0.,emission=0.,bars=False)
+        p['lights']=[lamp]
+        for fast in (False,True):
+            p['steps']=16
+            lamp['volume']=.7
+            bright=sample(ctx,p,camera,fast)[0]
+            lamp['volume']=0.
+            assert bright>sample(ctx,p,camera,fast)[0]+30
+            lamp['volume']=.7
+            p['steps']=0
+            assert bright>sample(ctx,p,camera,fast)[0]+30
+            p['steps']=16
+            lamp['pos'][2]=lamp['target'][2]=2.
+            assert sample(ctx,p,camera,fast)[0]<5
+            lamp['pos'][2]=lamp['target'][2]=.5
+
+
 def run(tmp):
     jar=world.JARS[0]
     ctx=moderngl.create_standalone_context(require=330)
+    check_beams(ctx)
     p=lighting.project(world.SAMPLE,world.BOUNDS,True)
     key='assets/minecraft/textures/block/stone.png'
     for i,color in enumerate(('red','blue')):
