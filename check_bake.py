@@ -7,7 +7,32 @@ import lighting
 import locations
 import scene
 import world
-from check_packs import sample
+from zipfile import ZipFile
+from check_packs import sample,compile_pack
+
+
+def check_large_export(ctx,jar):
+    """Regression: 68 shadow faces at 80 px used to generate megabytes of GLSL."""
+    p=lighting.project(world.SAMPLE,world.BOUNDS)
+    p['lights']=[lighting.light(kind,[3,4,5],[3,1,4]) for kind in [0,2,1,3,2]+[1]*8]
+    grid=[9,16,13]
+    count=9*16*13+68*80*80//2
+    words=[(i*2654435761)&0xffffffff for i in range(count)]
+    p['bake']=dict(resolution=80,grid=grid,words=words,signature=bake.signature(p),
+                   quality=next(k for k,v in bake.PRESETS.items() if v[0]==80))
+    with TemporaryDirectory() as folder:
+        for fast in (False,True):
+            dest=Path(folder)/'large.zip'
+            lighting.export(p,jar,dest,fast=fast)
+            with ZipFile(dest) as pack:
+                assert pack.getinfo('pack.mcmeta').file_size<16000
+                assert all(item.file_size<40000 for item in pack.infolist() if item.filename.endswith(('vsh','fsh')))
+                if fast:
+                    vertex=pack.read('assets/minecraft/shaders/core/terrain.vsh')
+                    assert b'lcTable[' not in vertex and b'lcLoad(' in vertex
+                compile_pack(ctx,pack,jar)
+            assert locations.read(dest)[0]==[lighting.location(p)]
+            assert p['bake']['words']==words
 
 
 def run():
@@ -35,6 +60,7 @@ def run():
     assert bake.active(p)
     lamp['pos'][1]+=.5
     assert not bake.active(p)
+    check_large_export(ctx,jar)
     print('PASS: ground occlusion, fog offsets, ZIP, cache and invalidation',list(bright),list(shaded))
 
 

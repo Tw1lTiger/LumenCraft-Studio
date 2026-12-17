@@ -63,7 +63,7 @@ class ExportJob(QThread):
                 backup=self.path.with_suffix('.zip.bak')
                 if backup.is_symlink():raise ValueError('Резервная копия — символическая ссылка')
                 shutil.copy2(self.path,backup)
-            lighting.export(self.project,self.jar,self.path,self.report)
+            lighting.export(self.project,self.jar,self.path,self.report,fast=self.fast)
         except Exception as exc:self.result=exc
 
 
@@ -242,7 +242,7 @@ class Studio(QMainWindow):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.7.1 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   0.7.2 · Java 26.4')
         self.render=None
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
@@ -282,6 +282,11 @@ class Studio(QMainWindow):
                     ('Показать / скрыть ручки',lambda:self.visibility.click())])]:
             menu=self.menuBar().addMenu(title)
             for text,cb in actions:menu.addAction(text).triggered.connect(cb)
+            if title=='Файл':
+                self.fast_zip=menu.addAction('ZIP: приоритет FPS')
+                self.fast_zip.setCheckable(True)
+                self.fast_zip.setChecked(self.settings.value('fastZip',True,type=bool))
+                self.fast_zip.triggered.connect(lambda on:self.settings.setValue('fastZip',on))
         create_menu=self.menuBar().addMenu('Добавить')
         for i,name in enumerate(lighting.TYPES):
             create_menu.addAction(icon(KINDS[i]),name).triggered.connect(lambda _,k=i:self.add(k))
@@ -1464,6 +1469,12 @@ class Studio(QMainWindow):
                  f'Скрытых граней: {stats["buried"]} · Анимаций: {len(objects.animations)} · Карт свечения: {len(objects.emissive)}',
                  f'Геометрия и пиксели в памяти: {(mesh.nbytes+images.nbytes)/2**20:.1f} МБ',
                  f'Активных источников и зон: {sum(bool(l["enabled"]) for l in self.p["lights"])}']
+        if not lighting.can_interpolate(self.p):
+            details.append('ZIP: Баланс · для бликов материалов нужны нормали поверхности')
+        elif self.fast_zip.isChecked():
+            details.append('ZIP: приоритет FPS · свет по вершинам, без размытия фокуса')
+        else:
+            details.append('ZIP: Баланс · свет по пикселям')
         if self.view.selected>=0:
             i=self.view.selected
             details.extend([objects[i][0],objects.ids[i] or 'Без UUID',objects.materials[i]])
@@ -1660,6 +1671,7 @@ class Studio(QMainWindow):
         dialog.setWindowTitle('LumenCraft Studio')
         job=ExportJob(self)
         job.project,job.jar,job.path=deepcopy(self.p),self.jar,path
+        job.fast=self.fast_zip.isChecked() and lighting.can_interpolate(self.p)
         job.progress.connect(dialog.setValue)
         job.finished.connect(dialog.accept)
         dialog.canceled.connect(job.requestInterruption)
@@ -1670,7 +1682,7 @@ class Studio(QMainWindow):
         job.deleteLater()
         if isinstance(job.result,InterruptedError):return self.notify('Сборка отменена')
         if job.result:return self.error(job.result)
-        self.notify('Собран ресурс-пак: '+str(path))
+        self.notify(('Приоритет FPS' if job.fast else 'Баланс')+' · Собран ресурс-пак: '+str(path))
 
     def export(self):
         if not self.p:return

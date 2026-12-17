@@ -33,9 +33,10 @@ def check_pack():
     p['surfaces']['test']=dict(name='Полка',box=[0,0,0,1,1,2],tint='#ff0000',glow=3.,shine=.3,roughness=.25)
     with TemporaryDirectory() as tmp:
         dest=Path(tmp)/'lens.zip'
-        lighting.export(p,world.JARS[0],dest)
+        lighting.export(p,world.JARS[0],dest,fast=True)
         assert locations.read(dest)[0]==[lighting.location(p)]
         with ZipFile(dest) as pack:
+            assert b'#define LC_VERTEX' not in pack.read('assets/minecraft/shaders/core/terrain.vsh')
             ctx=moderngl.create_standalone_context()
             compile_pack(ctx,pack,world.JARS[0])
             p.update(lights=[],ambient=0.,haze=0.)

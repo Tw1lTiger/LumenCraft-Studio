@@ -98,10 +98,16 @@ def run(tmp):
     lighting.activate(p,rows,1)
     assert sample(ctx,p,far['bounds'][:3])==rgb
     assert lighting.locations(p)==rows
+    lighting.export(p,jar,output,fast=True)
+    with ZipFile(output) as pack:
+        compile_pack(ctx,pack,jar)
+        assert b'#define LC_VERTEX' in pack.read('assets/minecraft/shaders/core/terrain.vsh')
+    assert locations.read(output)[0]==rows
     p['lights']=[]
     p['locations']=[]
-    lighting.export(p,jar,output)
-    with ZipFile(output) as pack:compile_pack(ctx,pack,jar)
+    for fast in (False,True):
+        lighting.export(p,jar,output,fast=fast)
+        with ZipFile(output) as pack:compile_pack(ctx,pack,jar)
     assert ctx.error=='GL_NO_ERROR'
     print('PASS: texture priority, shader isolation, combined ZIP, distant region, 40th light, empty scene, Java shader pairs')
 

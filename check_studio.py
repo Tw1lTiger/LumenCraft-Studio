@@ -38,11 +38,13 @@ def loaded():
     assert s.current()['name']=='Проверка'
     assert s.current()['linked']
     assert s.p['version']==4
+    s.fast_zip.setChecked(True)
     with patch.object(QFileDialog,'getSaveFileName',return_value=(str(tmp/'scene.zip'),'')):
         s.export()
     with ZipFile(tmp/'scene.zip') as pack:
         assert len(pack.namelist())==9 and not pack.testzip()
-        assert lighting.shader(s.p).encode() in pack.read('assets/minecraft/shaders/core/terrain.fsh')
+        for stage in ('vsh','fsh'):
+            assert lighting.shader(s.p,stage).encode() in pack.read('assets/minecraft/shaders/core/terrain.'+stage)
     compile_shaders(s.view,s.p)
     s.body.setSizes([1100,420])
     s.side.setSizes([260,500])

@@ -193,9 +193,38 @@ def records(data):
     return np.stack([data['lc'+k] for k in 'ABCDEFG'],axis=1)
 
 
-def shader(p=None):
+def compact_bake(row,data,atlas,probes,faces):
+    """Build a bounded shader representation; keep original data for editing."""
+    n=atlas['resolution']
+    grid=atlas['grid']
+    words=np.asarray(atlas['words'],dtype='u4')
+    start=math.prod(grid)
+    # Average in linear light, not in the square-root encoded colour space.
+    cells=words[:start].reshape(grid)
+    rgb=((cells[...,None] >> np.array([0,8,16],dtype='u4')) & 255).astype(float)**2
+    size=[min(4,d) for d in grid]
+    for axis,count in enumerate(size):
+        rgb=np.stack([part.mean(axis=axis) for part in np.array_split(rgb,count,axis)],axis=axis)
+    probes.extend(int(r)+256*int(g)+65536*int(b) for r,g,b in np.rint(np.sqrt(rgb)).reshape(-1,3))
+    data['lcGrid']=[*size,4]
+    # Each cube face fits in four uints. Nonlinear depth preserves near detail.
+    depth=words[start:].astype('<u4').view('<u2').reshape(-1,4,n//4,4,n//4)
+    distance=np.quantile(depth,.5,axis=(2,4))/128.
+    packed=np.minimum(255,np.rint(np.sqrt(distance)*30)).astype('u4')
+    cursor=0
+    for i,l in enumerate(l for l in row['lights'] if l['enabled']):
+        if l['kind']>=6:continue
+        count=1 if l['kind'] in (2,4) else 6
+        data['lcF'][i,0]=len(faces)*8
+        for face in packed[cursor:cursor+count]:
+            faces.append(tuple(sum(int(x)<<(8*k) for k,x in enumerate(line)) for line in face))
+        cursor+=count
+
+
+def shader(p=None,stage=''):
     camera=',ivec3 cameraBlock' if p is not None else ''
-    header='vec3 lcShade(vec3 albedo,vec3 p,vec3 eye'+camera+'){\n    vec3 n=normalize(cross(dFdx(p),dFdy(p)));\n'
+    normal='vec3(0.)' if stage=='vsh' else 'normalize(cross(dFdx(p),dFdy(p)))'
+    header='vec3 lcShade(vec3 albedo,vec3 p,vec3 eye'+camera+'){\n    vec3 n='+normal+';\n'
     if p is None:
         return '''uniform int lcCount,lcSurfaces;
 uniform vec3 lcSize,lcFog;
@@ -222,15 +251,23 @@ vec4 lcRead(int i,int k){
     # Subtract block coordinates as integers before converting to local floats.
     # This keeps distant locations precise regardless of the active editor tab.
     values=[]
-    words=[]
+    probes=[]
+    faces=[]
     cases=[]
     for row in locations(p):
         count,data=params(row)
         start=len(values)//STRIDE
-        base=len(words)
+        base=len(probes)
         atlas=bake.active(row)
-        if atlas:words.extend(atlas['words'])
-        values.extend(vec(v) for v in records(data).reshape(-1,4))
+        if atlas and stage!='fsh':compact_bake(row,data,atlas,probes,faces)
+        data['lcFx'][0]=min(3,data['lcFx'][0])
+        table=records(data)
+        if stage=='vsh':
+            table=table[:count]
+        elif stage=='fsh':
+            table=table[count:]
+            count=0
+        values.extend(vec(v) for v in table.reshape(-1,4))
         origin='ivec3('+','.join(str(int(x)) for x in row['bounds'][:3])+')'
         size=vec(data['lcSize'])
         cases.append(f'''    {{
@@ -239,16 +276,35 @@ vec4 lcRead(int i,int k){
             return lcLocal(albedo,localPos,eye+delta,n,{size},{vec(data["lcEnv"])},{vec(data["lcFog"])},{start},{start+count},{len(row['surfaces'])},{base},{vec(data["lcGrid"])},{vec(data["lcGrade"])},{vec(data["lcAir"])},{vec(data["lcFx"])},{vec(data["lcLens"])});
     }}
 ''')
-    table=',\n'.join(values or ['vec4(0.)'])
-    src=f'const vec4 lcTable[{max(1,len(values))}]=vec4[]({table});\n'
-    src+='vec4 lcRead(int i,int k){return lcTable[i*7+k];}\n'
+    if stage=='vsh':
+        # Vulkan can lower dynamically indexed constants to a private copy
+        # per invocation. Load one complete light from literals instead.
+        lines=['void lcLoad(int i,out vec4 a,out vec4 b,out vec4 c,out vec4 d,out vec4 e,out vec4 f,out vec4 g){switch(i){']
+        for i in range(0,len(values),STRIDE):
+            fields=''.join(f'{k}={v};' for k,v in zip('abcdefg',values[i:i+STRIDE]))
+            lines.append(f'case {i//STRIDE}:{fields}return;')
+        src='\n'.join(lines)+'\ndefault:a=b=c=d=e=f=g=vec4(0.);}}\n'
+    else:
+        table=',\n'.join(values or ['vec4(0.)'])
+        src=f'const vec4 lcTable[{max(1,len(values))}]=vec4[]({table});\n'
+        src+='vec4 lcRead(int i,int k){return lcTable[i*7+k];}\n'
     src+='#ifndef LC_GAME\nconst float lcTime=0.;const vec2 lcScreen=vec2(1920.,1080.);\n#endif\n'
-    if words:
-        words.extend([0]*(-len(words)%4))
-        numbers=','.join('uvec4('+','.join(str(int(w))+'u' for w in words[i:i+4])+')' for i in range(0,len(words),4))
-        src+=f'const uvec4 lcBaked[{len(words)//4}]=uvec4[]({numbers});\n'
-        src+='uint lcWord(int j){return lcBaked[j/4][j%4];}\n'
-    else:src+='uint lcWord(int j){return 0u;}\n'
+    src+='#define LC_COMPACT\n'
+    def lookup(name,rows):
+        # No dynamically indexed large constant arrays in Vulkan private storage.
+        lines=[f'uvec4 {name}(int i){{switch(i){{']
+        for i,values in enumerate(rows):
+            lines.append(f'case {i}:return uvec4('+','.join(f'{v}u' for v in values)+');')
+        return '\n'.join(lines)+'\ndefault:return uvec4(0u);}}\n'
+    probes.extend([0]*(-len(probes)%4))
+    src+=lookup('lcProbes',[probes[i:i+4] for i in range(0,len(probes),4)])
+    src+='uint lcWord(int j){return lcProbes(j/4)[j%4];}\n'
+    src+=lookup('lcFace',faces)
+    if stage:
+        vertex=stage=='vsh'
+        src+='#define LC_VERTEX\n' if vertex else '#define LC_INTERPOLATE\n'
+        for slot,var in enumerate(('vec3 lcMultiplier','vec4 lcAdditive','vec4 lcVolume'),9):
+            src+=f'layout(location={slot}) '+('out ' if vertex else 'in ')+var+';\n'
     return src+SHADER+header+''.join(cases)+'    return albedo;\n}\n'
 
 
@@ -293,15 +349,29 @@ def once(text,needle,repl):
     return text.replace(needle,repl)
 
 
-def export(p,jar,dest,progress=lambda value:None):
+def can_interpolate(p):
+    # Highlights need per-fragment normals, which terrain vertices don't supply.
+    return not any(s['shine'] for r in locations(p) for s in r['surfaces'].values())
+
+
+def export(p,jar,dest,progress=lambda value:None,fast=False):
     progress(0)
     if len({row['dimension'] for row in locations(p)})>1:
         raise ValueError('Соберите измерения отдельно: шейдер различает области только по координатам.')
     # No project strings or file paths are injected into shader source.
-    code=shader(p)
-    focus=surface_focus(p)
-    files={'pack.mcmeta':json.dumps({'pack':dict(min_format=104,max_format=104,description='LumenCraft Studio | Java 26.4'),
-            'lumencraft':dict(version=4,locations=locations(p))},ensure_ascii=False,allow_nan=False)}
+    rows=locations(p)
+    fast=fast and can_interpolate(p)
+    code=shader(p,'fsh' if fast else '')
+    vertex_code=shader(p,'vsh') if fast else ''
+    focus='' if fast else surface_focus(p)
+    files={}
+    # Keep editor-only maps out of the game's JSON parser.
+    for i,row in enumerate(rows):
+        if row['bake']:
+            files[f'lumencraft/{i}.bin']=np.asarray(row['bake']['words'],dtype='<u4').tobytes()
+            rows[i]=dict(row,bake=None,binary_bake={k:v for k,v in row['bake'].items() if k!='words'})
+    files['pack.mcmeta']=json.dumps({'pack':dict(min_format=104,max_format=104,description='LumenCraft Studio | Java 26.4'),
+            'lumencraft':dict(version=4,fast=fast,locations=rows)},ensure_ascii=False,allow_nan=False)
     with ZipFile(jar) as client:
         ver=json.loads(client.read('version.json'))
         if ver['id']!='26.4' or ver['pack_version']['resource_major']!=104:raise ValueError('Нужна Java 26.4')
@@ -312,12 +382,21 @@ def export(p,jar,dest,progress=lambda value:None):
                 src=client.read(path).decode()
                 vertex=ext=='vsh'
                 extra='layout(location=8) '+('out' if vertex else 'in')+' vec3 lcPosition;\n'
+                if not vertex or fast:
+                    if kind!='terrain':extra+='#include <minecraft:globals.glsl>\n'
+                    extra+='#define LC_GAME\n#define lcTime (GameTime*1200.)\n#define lcScreen ScreenSize\n'
                 if vertex:
                     pos='pos' if kind in ('terrain','block') else 'Position'
-                    src=once(src,'    gl_Position =',f'    lcPosition={pos};\n    gl_Position =')
+                    setup=f'    lcPosition={pos};\n'
+                    if fast:
+                        extra+=vertex_code
+                        setup+='''    lcAdditive=vec4(0.);
+    lcVolume=vec4(0.);
+    lcMultiplier=lcShade(vec3(1.),lcPosition-CameraOffset,-CameraOffset,ivec3(CameraBlockPos));
+'''
+                    src=once(src,'    gl_Position =',setup+'    gl_Position =')
                 else:
-                    if kind!='terrain':extra+='#include <minecraft:globals.glsl>\n'
-                    extra+='#define LC_GAME\n#define lcTime (GameTime*1200.)\n#define lcScreen ScreenSize\n'+code
+                    extra+=code
                     if focus:
                         extra+=focus
                         sample='texture(Sampler0, texCoord0)'
@@ -339,7 +418,7 @@ def export(p,jar,dest,progress=lambda value:None):
                 z.writestr(name,assets.read(name))
         progress(90)
         with ZipFile(tmp) as z:
-            if z.testzip() or len(z.namelist())!=9+len(assets.overrides):raise IOError('Повреждён архив')
+            if z.testzip() or len(z.namelist())!=len(files)+len(assets.overrides):raise IOError('Повреждён архив')
         progress(99)
         tmp.replace(dest)
     finally:tmp.unlink(missing_ok=True)

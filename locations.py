@@ -1,6 +1,7 @@
 """Import numeric lighting data only; never run shader code from a ZIP."""
 import json
 import re
+import numpy as np
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -57,6 +58,12 @@ def read(path):
             data=meta['lumencraft']
             if data['version'] not in (3,4):raise ValueError('Неизвестная версия пакета')
             rows=data['locations']
+            remaining=16<<20
+            for i,row in enumerate(rows):
+                if 'binary_bake' in row:
+                    raw=limited(pack,f'lumencraft/{i}.bin',remaining)
+                    remaining-=len(raw)
+                    row['bake']=dict(row.pop('binary_bake'),words=np.frombuffer(raw,dtype='<u4').tolist())
         else:
             shader='assets/minecraft/shaders/core/terrain.fsh'
             if shader not in pack.NameToInfo:raise ValueError('Нет освещения LumenCraft в этом ZIP')
