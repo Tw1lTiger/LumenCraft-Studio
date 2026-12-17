@@ -12,6 +12,12 @@ JARS = list(BASE.glob('meta/versions/26.4*/*.jar')) + list((BASE.parent/'.minecr
 SAMPLE = Path(os.getenv('LUMENCRAFT_SAMPLE') or BASE/'LumenCraftSample')
 BOUNDS = [-30,-61,-36,-20,-53,-23]
 AIR = {'air','cave_air','void_air','barrier','light','structure_void'}
+MAX_AXIS=128
+MAX_VOLUME=131072
+
+
+def fits(dims):
+    return min(dims)>0 and max(dims)<=MAX_AXIS and np.prod(dims)<=MAX_VOLUME
 
 
 def player(world):
@@ -103,11 +109,11 @@ def patterns(entries):
 def blocks(world,bounds,banners=None,dimension='overworld',biomes=None):
     x,y,z,X,Y,Z=bounds
     for (a,b,c),pal,ids in sections(world,bounds,banners,dimension,biomes):
-        mask=np.array([name not in AIR for name,_ in pal])[ids]
+        # Skip cells outside the selection before creating Python coordinates.
+        window=ids[max(0,y-b):Y-b+1,max(0,z-c):Z-c+1,max(0,x-a):X-a+1]
+        mask=np.array([name not in AIR for name,_ in pal])[window]
         for j,k,i in zip(*np.where(mask)):
-            p=(a+int(i),b+int(j),c+int(k))
-            if x<=p[0]<=X and y<=p[1]<=Y and z<=p[2]<=Z:
-                yield p,pal[ids[j,k,i]]
+            yield (max(a,x)+int(i),max(b,y)+int(j),max(c,z)+int(k)),pal[window[j,k,i]]
 
 
 def overview(world,cx,cz,r=48,dimension='overworld'):

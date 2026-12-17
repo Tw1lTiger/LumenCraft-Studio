@@ -4,6 +4,7 @@ from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPen, QPixma
 from PySide6.QtWidgets import (QWidget, QLabel, QPushButton, QSlider, QDialog,
     QVBoxLayout, QHBoxLayout, QLineEdit, QDoubleSpinBox, QSizePolicy)
 from scene import DYES
+import sequence
 from skin import (icon, KINDS, TRACK, FILL, HANDLE, SHADOW, SILVER, MUTED,
                   FOCUS, ACCENT, INK)
 
@@ -61,6 +62,9 @@ class Track(QSlider):
         q.fillRect(2,8,w-4,8,QColor(TRACK))
         q.fillRect(2,8,x+5,8,QColor(FILL if self.isEnabled() else SILVER))
         for i in range(12,w-3,12):q.fillRect(i,8,2,8,QColor(TRACK))
+        for tick in getattr(self,'markers',()):
+            px=round((w-14)*tick/self.maximum())+7
+            q.fillRect(px-2,1,5,22,QColor(ACCENT))
         q.fillRect(x,2,14,20,QColor(FOCUS if self.hasFocus() else SHADOW))
         q.fillRect(x+1,3,12,18,QColor(HANDLE))
         q.fillRect(x+3,5,10,16,QColor(SILVER))
@@ -144,6 +148,13 @@ class LightRow(QWidget):
         self.toggles['visible'].setIcon(icon('eye' if l.get('visible',True) else 'closed'))
         self.toggles['enabled'].setIcon(icon('on' if l['enabled'] else 'off'))
         self.full=(l['group']+' / ' if l.get('group') else '')+l['name']
+        flags=sequence.layer(self.studio.p,l)
+        prefix=('Блок · ' if flags.get('locked') else '')+('Выкл · ' if not sequence.visible(self.studio.p,l) else '')
+        if l.get('layer'):prefix+=l['layer']+' / '
+        if l.get('keys'):prefix+='◆ '
+        self.full=prefix+self.full
+        self.title.setToolTip(self.full)
+        for control in self.toggles.values():control.setEnabled(not flags.get('locked',False))
         self.title.setText(self.title.fontMetrics().elidedText(self.full,Qt.ElideRight,max(40,self.title.width())))
 
     def resizeEvent(self,e):
@@ -153,6 +164,7 @@ class LightRow(QWidget):
 
     def mouseDoubleClickEvent(self,e):
         self.studio.list.setCurrentRow(self.index)
+        if sequence.locked(self.studio.p,self.studio.current()):return
         self.title.hide()
         self.editor.setText(self.studio.p['lights'][self.index]['name'])
         self.editor.show()

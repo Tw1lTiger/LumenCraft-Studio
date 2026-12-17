@@ -5,6 +5,8 @@ import tempfile
 import math
 import numpy as np
 import bake
+import sequence
+import world
 from resources import Assets
 
 ROOT=Path(__file__).resolve().parent
@@ -22,7 +24,8 @@ ENV=dict(bloom=0.,threshold=.8,focus=4.,aperture=0.,
          exposure=0.,contrast=1.,saturation=1.,warmth=0.,fog_start=.4,fog_end=192.,
          fog_height=128.,bounce=1.,steps=16,dust=0.,grain=0.,vignette=0.)
 EXTRA=dict(softness=.5,blend=.55,pulse=0.,speed=1.,emission=1.,spill=1.,falloff=1.,two_sided=False,scatter=.35)
-LOCATION_KEYS=('bounds','ambient','haze','fog','sky','lights','camera','title','bake','cameras','dimension','surfaces',*ENV)
+LOOK_FIELDS=('ambient','haze','fog','sky','lights','surfaces','layers','solo',*ENV)
+LOCATION_KEYS=('bounds','camera','title','bake','cameras','dimension','variants',*LOOK_FIELDS)
 STRIDE=7
 WINDOW=dict(bars=True,bar_y=0.,bar_height=.13,bar_count=1)
 FINISHES={'Обычный':(0.,0.,.5),'Стекло':(0.,1.2,.08),'Металл':(0.,1.5,.28),'Экран':(1.4,0.,.4)}
@@ -54,12 +57,12 @@ def migrate(p):
     return p
 
 
-def validate_location(p):
+def validate_location(p,variant=False):
     b=p['bounds']
     if len(b)!=6 or not all(type(x)==int and abs(x)<=30000000 for x in b):
         raise ValueError('Некорректные координаты локации')
     size=[b[i+3]-b[i]+1 for i in range(3)]
-    if min(size)<1 or max(size)>96 or math.prod(size)>65536:raise ValueError('Неверный размер локации')
+    if not world.fits(size):raise ValueError('Неверный размер локации')
     p.setdefault('title','Область '+', '.join(map(str,b[:3])))
     if not isinstance(p['title'],str) or len(p['camera'])!=5 or not np.isfinite(p['camera']).all():
         raise ValueError('Неверная локация')
@@ -69,6 +72,14 @@ def validate_location(p):
     p.setdefault('bake',None)
     p.setdefault('cameras',{})
     p.setdefault('surfaces',{})
+    sequence.validate(p)
+    if not variant:
+        variants=p.setdefault('variants',{})
+        if not isinstance(variants,dict):raise ValueError('Неверные варианты освещения')
+        for name,state in variants.items():
+            if not isinstance(name,str) or not name.strip() or not isinstance(state,dict) or set(state)!=set(LOOK_FIELDS):
+                raise ValueError('Неверный вариант освещения')
+            validate_location(dict(p,**state,bake=None),True)
     if not isinstance(p['surfaces'],dict):raise ValueError('Неизвестный формат материалов')
     for key,surface in p['surfaces'].items():
         if not isinstance(key,str) or not isinstance(surface,dict) or not isinstance(surface.get('name'),str):
@@ -114,7 +125,7 @@ def validate_location(p):
             if not all(MIN_SIZE<=l[k]<=MAX_SIZE for k in ('width','height')):
                 raise ValueError('Размер источника вне диапазона')
     bake.validate(p)
-    params(dict(p,bake=None,lights=[dict(l,enabled=True) for l in p['lights']]))
+    params(dict(p,bake=None,layers={},solo=None,lights=[dict(l,enabled=True) for l in p['lights']]))
 
 
 def dimensions(l,w,h,driver=None):
@@ -157,11 +168,10 @@ def rgb(s):
     return [int(s[j:j+2],16)/255 for j in (1,3,5)]
 
 
-def params(p):
-    lights=p['lights']
+def params(p,seconds=None):
     dims=np.subtract(p['bounds'][3:],p['bounds'][:3])+1
     data={'lcSize':dims,'lcEnv':[p['ambient'],p['haze']],'lcFog':rgb(p['fog'])}
-    active=[l for l in lights if l['enabled']]
+    active=sequence.active(p)
     surfaces=p.get('surfaces',{})
     for key in 'ABCDEFG':data['lc'+key]=np.zeros((len(active)+len(surfaces),4),'f4')
     atlas=bake.active(p)
@@ -178,6 +188,7 @@ def params(p):
         data['lcA'][i]=[*l['pos'],l['kind']]
         data['lcB'][i]=[*target,l['radius']]
         data['lcC'][i]=[*rgb(l['color']),l['power']]
+        if seconds is not None and l.get('keys'):data['lcC'][i]=sequence.sample(l['keys'],seconds)
         data['lcD'][i]=[l['width'],l['volume'],l.get('roll',0.),l.get('height',1.)]
         data['lcE'][i]=[l.get('scatter',.35) if l['kind']==1 else l.get('legacy',False),l.get('bar_count',1) if l.get('bars') else 0,
                         l.get('bar_y',0.),l.get('bar_height',.13)]
@@ -223,7 +234,7 @@ def compact_bake(row,data,atlas,probes,faces):
     # Reserve 255 for open sky; sqrt alone previously lost every blocker past 72 m.
     packed=np.where(distance>=511,255,np.minimum(254,np.rint(np.log2(1+distance)*28))).astype('u4')
     cursor=0
-    for i,l in enumerate(l for l in row['lights'] if l['enabled']):
+    for i,l in enumerate(sequence.active(row)):
         if l['kind']>=6:continue
         count=1 if l['kind'] in (2,4) else 6
         data['lcF'][i,0]=len(faces)*8
@@ -279,11 +290,11 @@ vec4 lcRead(int i,int k){
 }
 '''
     def vec(v):return f'vec{len(v)}('+','.join(f'{t:.7f}' for t in v)+')'
-    def beams(table,row,atlas):
+    def beams(table,row,atlas,tracks):
         lines=['vec3 shafts=vec3(0.);']
         if stage=='vsh' or not row['steps']:return lines[0]
-        for a,b,c,shape,frame,tuning,anim in table:
-            if a[3] not in (1,2) or shape[1]<=0 or c[3]<=0:continue
+        for i,(a,b,c,shape,frame,tuning,anim) in enumerate(table):
+            if a[3] not in (1,2) or shape[1]<=0 or (c[3]<=0 and i not in tracks):continue
             axis=b[:3].astype(float)-a[:3]
             length=np.linalg.norm(axis)
             if length<.00001:continue
@@ -299,6 +310,9 @@ vec4 lcRead(int i,int k){
                 extent=vec([shape[0],shape[0]/1.12 if frame[0]>.5 else shape[3]])
                 value=f'lcShaftWindow({args},{right},{extent},{reach:.6f},{b[3]:.6f},{vec(frame)})'
             power=vec(c[:3]*c[3]*shape[1])
+            if i in tracks:
+                lines.append(f'vec4 beam{i}={tracks[i]}();')
+                power=f'beam{i}.rgb*beam{i}.a*{shape[1]:.7f}'
             if anim[0]>0:power+=f'*(1.-{anim[0]:.6f}*(.5+.5*cos(6.2831853*lcTime*{anim[1]:.6f})))'
             lines.append(f'shafts+={power}*{value};')
         if len(lines)>1:
@@ -310,13 +324,23 @@ vec4 lcRead(int i,int k){
     probes=[]
     faces=[]
     cases=[]
-    for row in locations(p):
+    functions=[]
+    animated=[]
+    for area,row in enumerate(locations(p)):
         count,data=params(row)
         start=len(values)//STRIDE
         base=len(probes)
         atlas=bake.active(row)
         # Read the original offsets before compact_bake remaps them.
-        shafts=beams(records(data)[:count],row,atlas)
+        tracks={}
+        for i,lamp in enumerate(sequence.active(row)):
+            if not lamp.get('keys'):continue
+            if stage=='fsh' and (lamp['kind'] not in (1,2) or not row['steps'] or lamp['volume']<=0):continue
+            name=f'lcTrack{area}_{i}'
+            tracks[i]=name
+            functions.append(sequence.function(name,lamp['keys'],vec))
+            if stage!='fsh':animated.append(f'case {start+i}:return {name}();')
+        shafts=beams(records(data)[:count],row,atlas,tracks)
         if atlas and stage!='fsh':compact_bake(row,data,atlas,probes,faces)
         table=records(data)
         if stage=='vsh':
@@ -349,6 +373,9 @@ vec4 lcRead(int i,int k){
         src+='vec4 lcRead(int i,int k){return lcTable[i*7+k];}\n'
     src+='#ifndef LC_GAME\nconst float lcTime=0.;const vec2 lcScreen=vec2(1920.,1080.);\n#endif\n'
     src+='#define LC_COMPACT\n'
+    src+=''.join(functions)
+    if animated:
+        src+='#define LC_TRACKS\nvec4 lcAnimate(int i,vec4 c){switch(i){'+''.join(animated)+'default:return c;}}\n'
     def lookup(name,rows):
         # No dynamically indexed large constant arrays in Vulkan private storage.
         lines=[f'uvec4 {name}(int i){{switch(i){{']
@@ -426,7 +453,7 @@ def game_sources(p,fast):
 def budget(p,fast):
     rows=locations(p)
     vertex,fragment,focus=game_sources(p,fast)
-    counts=[sum(l['enabled'] for l in r['lights']) for r in rows]
+    counts=[len(sequence.active(r)) for r in rows]
     beams=fragment.count('*lcShaft(')+fragment.count('*lcShaftWindow(')
     size=len(vertex)+len(fragment)+len(focus)
     warnings=[]

@@ -120,6 +120,16 @@ def run():
         assert not p['surfaces']
         studio.redo()
         assert key in p['surfaces']
+        studio.filter('')
+        v.selected=0
+        studio.copy_material()
+        studio.objects.clearSelection()
+        for item in studio.object_items[:2]:item.setSelected(True)
+        studio.paste_material()
+        assert len(p['surfaces'])==2
+        assert p['surfaces'][data[2].ids[1]]['glow']==2.
+        studio.undo()
+        assert list(p['surfaces'])==[key]
         studio.game_button.click()
         for name,(glow,shine,roughness) in lighting.FINISHES.items():
             p['surfaces'][key].update(finish=name,glow=glow,shine=shine,roughness=roughness)

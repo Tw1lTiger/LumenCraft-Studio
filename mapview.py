@@ -204,8 +204,9 @@ class Region(QDialog):
     def changed(self):
         b=self.bounds()
         dims=[b[i+3]-b[i]+1 for i in range(3)]
-        ok=min(dims)>0 and max(dims)<=96 and np.prod(dims)<=65536
-        self.desc.setText(' × '.join(map(str,dims))+' блоков' if ok else 'Проверьте границы: ≤ 96 по оси,\nдо 65 536 блоков по объёму.')
+        ok=world.fits(dims)
+        self.desc.setText(' × '.join(map(str,dims))+' блоков' if ok else
+                          f'Проверьте границы: ≤ {world.MAX_AXIS} по оси,\nдо {world.MAX_VOLUME:,} блоков по объёму.'.replace(',',' '))
         self.ok.setEnabled(bool(ok))
         self.map.update()
 

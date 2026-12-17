@@ -186,6 +186,9 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
         vec4 a=lcRead(i,0),b=lcRead(i,1),c=lcRead(i,2),shape=lcRead(i,3),frame=lcRead(i,4);
         vec4 tuning=lcRead(i,5),anim=lcRead(i,6);
 #endif
+#ifdef LC_TRACKS
+        c=lcAnimate(i,c);
+#endif
         if(c.a<=0.)continue;
         if(anim.x>0.)c.a*=1.-anim.x*(.5+.5*cos(6.2831853*lcTime*anim.y));
         vec3 v=p-a.xyz;

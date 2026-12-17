@@ -8,6 +8,7 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from gizmo import Handles
 
 import lighting
+import sequence
 import bake
 from optics import Lens
 from scene import TRI
@@ -126,6 +127,7 @@ class View(QOpenGLWidget):
         self.split=0
         self.surface_preview=None
         self.game=False
+        self.playhead=None
         self.fast=True
         self.game_key=None
         self.game_objects=[]
@@ -186,7 +188,7 @@ class View(QOpenGLWidget):
     def prepare_game(self,project):
         # Moving the camera never recompiles a shader. Bakes are replaced as a unit.
         key=(self.fast,project['bounds'][:3],repr([
-            ({k:v for k,v in r.items() if k not in ('camera','cameras','bake')},id(r['bake']))
+            ({k:v for k,v in r.items() if k not in ('camera','cameras','bake','variants')},id(r['bake']))
             for r in lighting.locations(project)]))
         if key==self.game_key:return self.game_objects
         self.release_game()
@@ -318,7 +320,8 @@ class View(QOpenGLWidget):
         if lens:self.lens.begin(ctx.viewport[2:])
         ctx.clear(*lighting.rgb(self.project['sky']),alpha=1.)
         prog=self.program
-        n,data=lighting.params(project)
+        seconds=time.monotonic()%1200 if self.playhead is None else self.playhead
+        n,data=lighting.params(project,seconds)
         if self.adaptive.isActive() or self.handles.drag:
             data['lcFx'][0]=min(8,data['lcFx'][0])
         prog['lcCount'].value=n
@@ -326,7 +329,7 @@ class View(QOpenGLWidget):
         for k in ('lcSize','lcEnv','lcFog','lcGrid','lcGrade','lcAir','lcFx'):
             prog[k].value=tuple(map(float,data[k]))
         prog['lcScreen'].value=(self.width()*d,self.height()*d)
-        prog['lcTime'].value=time.monotonic()%1200
+        prog['lcTime'].value=seconds
         animations=getattr(self.data[2],'animations',{})
         tick=int(time.monotonic()*20)
         for layer,(frames,times) in animations.items():
@@ -334,7 +337,8 @@ class View(QOpenGLWidget):
             if self.frame_ids.get(layer)!=frame:
                 self.texture.write(frames[frame].tobytes(),viewport=(0,0,layer,64,64,1))
                 self.frame_ids[layer]=frame
-        animate=self.measure or animations or self.lit and (self.project['dust'] or any(l['enabled'] and l['pulse'] for l in self.project['lights']))
+        animate=self.measure or animations or self.lit and self.playhead is None and (
+            project['dust'] or any(l['pulse'] or l.get('keys') for l in sequence.active(project)))
         interval=16 if self.measure else 33
         if self.animation.interval()!=interval:self.animation.setInterval(interval)
         if animate and not self.animation.isActive():self.animation.start()
@@ -371,7 +375,7 @@ class View(QOpenGLWidget):
         vao,reverse,blend=self.vao,self.reverse_vao,self.blend_vao
         if game:
             prog,vao,reverse,blend=game
-            if 'lcTime' in prog:prog['lcTime'].value=time.monotonic()%1200
+            if 'lcTime' in prog:prog['lcTime'].value=seconds
             if 'lcScreen' in prog:prog['lcScreen'].value=(self.width()*d,self.height()*d)
         prog['vp'].write(self.matrix().T.astype('f4').tobytes())
         if 'eye' in prog:prog['eye'].value=tuple(self.project['camera'][:3])
@@ -428,8 +432,8 @@ class View(QOpenGLWidget):
             w=(q@direction)/det
             t=(e2*q).sum(1)/det
             mask=(v>=0)&(v<=1)&(w>=0)&(w<=1)&(t>.01)&(eye[1]+t*direction[1]<=self.cut)
-        for j in np.argsort(np.where(mask,t,np.inf)):
-            if not mask[j]:break
+        hits=np.flatnonzero(mask)
+        for j in hits[np.argsort(t[hits])]:
             if hasattr(self.data[2],'buried') and self.data[2].buried[j]:continue
             uv=mesh[j,:,3:5]
             col,row=np.clip((64*(uv[0]+v[j]*(uv[1]-uv[0])+w[j]*(uv[3]-uv[0]))).astype(int),0,63)

@@ -18,6 +18,8 @@ from controls import Number, Track, Scrub, Group, LightRow, Picker, swatch
 import lighting, scene, world, locations,bake
 from mapview import Region
 from viewport import View
+from director import Director
+import sequence
 
 ROOT = Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent
 STORAGE=Path(os.getenv('LOCALAPPDATA',Path.home()))/'LumenCraft'
@@ -237,12 +239,14 @@ class Assembly(QDialog):
         self.accept()
 
 
-class Studio(QMainWindow):
+class Studio(QMainWindow,Director):
     def __init__(self,settings=None):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   0.8.0 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   0.9.0 · Java 26.4')
+        self.previous=None
+        self.panel_left=False
         self.render=None
         self.setWindowIcon(icon('lamp'))
         self.resize(1390, 820)
@@ -295,6 +299,8 @@ class Studio(QMainWindow):
             create_menu.addAction(icon(KINDS[i]),name).triggered.connect(lambda _,k=i:self.add(k))
         self.render_menu=self.menuBar().addMenu('Свет')
         self.render_menu.addAction('Материал выбранного объекта…').triggered.connect(self.edit_surface)
+        self.render_menu.addAction('Копировать материал').triggered.connect(self.copy_material)
+        self.render_menu.addAction('Нанести на выделенные объекты').triggered.connect(self.paste_material)
         self.render_menu.addAction('Материалы локации…').triggered.connect(self.choose_surface)
         self.render_menu.addAction('Создать окно по стеклу').triggered.connect(self.detect_window)
         self.render_menu.addAction('Привязать свет к выбранному объекту').triggered.connect(self.attach)
@@ -408,6 +414,7 @@ class Studio(QMainWindow):
         self.search.textChanged.connect(self.filter)
         left.addWidget(self.search)
         self.objects = QTreeWidget()
+        self.objects.setSelectionMode(QTreeWidget.ExtendedSelection)
         self.objects.setHeaderHidden(True)
         self.objects.setUniformRowHeights(True)
         self.objects.setIndentation(14)
@@ -470,6 +477,7 @@ class Studio(QMainWindow):
         overlay.addLayout(game_row)
         self.game_button=button(game_row,'Как в Minecraft · F8',lambda on:self.game_action.setChecked(on),'tool')
         self.game_button.setCheckable(True)
+        self.game_button.setMinimumWidth(205)
         self.view.preview_mode.connect(self.game_button.setText)
         self.game_button.setToolTip('Шейдер освещения из ZIP на геометрии редактора. Базовый свет игры может отличаться.')
         game_row.addStretch()
@@ -674,6 +682,7 @@ class Studio(QMainWindow):
         self.tabs.currentChanged.connect(self.tab_changed)
         self.empty.hide()
         self.env=env
+        self.setup_director(center,lights.layout())
         self.lightpanel.setEnabled(False)
         self.select(-1)
 
@@ -685,7 +694,7 @@ class Studio(QMainWindow):
             b.setText(' '+lighting.TYPES[i] if self.width()>=1240 else '')
 
     def coordinate_layout(self,*args):
-        available=self.body.sizes()[0]
+        available=self.body.sizes()[int(self.panel_left)]
         wide=available>=880
         for field in self.coords.values():field.setFixedWidth(88 if wide and available<940 else 96)
         self.target_caption.setFixedWidth(40 if wide else 82)
@@ -745,7 +754,9 @@ class Studio(QMainWindow):
         self.scrubbing=False
 
     def snapshot(self):
-        state={k:deepcopy(self.p[k]) for k in ('lights','ambient','haze','fog','sky','cameras','surfaces',*lighting.ENV)}
+        state={k:deepcopy(self.p[k]) for k in ('cameras',*lighting.LOOK_FIELDS)}
+        # Stored variants are immutable snapshots, not live light dictionaries.
+        state['variants']=self.p['variants'].copy()
         state['bake']=self.p['bake']
         return state,self.list.currentRow()
 
@@ -855,6 +866,8 @@ class Studio(QMainWindow):
                 names=[y['name'] for x,y in zip(a['lights'],b['lights']) if x!=y]
                 desc='Свет: '+', '.join(names)[:60]
             elif a['cameras']!=b['cameras']:desc='Ракурсы'
+            elif a['variants']!=b['variants']:desc='Варианты света'
+            elif a['layers']!=b['layers'] or a['solo']!=b['solo']:desc='Слои'
             elif list(a['surfaces'].items())!=list(b['surfaces'].items()):desc='Материал'
             elif a['bake'] is not b['bake']:desc='Запекание'
             else:desc='Окружение'
@@ -918,7 +931,10 @@ class Studio(QMainWindow):
             name = QFileDialog.getOpenFileName(self,'Клиент Java 26.4','','JAR (*.jar)')[0]
             if not name:return
             self.jar = Path(name)
-        if show_library:return self.library()
+        if show_library:
+            if len(sys.argv)==2 and Path(sys.argv[1]).suffix.lower()=='.lumen':
+                return self.read_project(sys.argv[1])
+            return self.library()
         if world.SAMPLE.is_dir():
             self.load(lighting.project(world.SAMPLE,world.BOUNDS,True))
         else:self.region()
@@ -935,6 +951,7 @@ class Studio(QMainWindow):
         else:
             self.settings.setValue('columns',self.body.saveState())
             self.settings.setValue('panels',self.side.saveState())
+            self.settings.setValue('panelLeft',self.panel_left)
             self.recovery.unlink(missing_ok=True)
             e.accept()
 
@@ -956,7 +973,7 @@ class Studio(QMainWindow):
 
     def batch(self,key,value):
         if not self.p or self.job:return
-        indices=[i.row() for i in self.list.selectedIndexes()]
+        indices=[i.row() for i in self.list.selectedIndexes() if not sequence.locked(self.p,self.p['lights'][i.row()])]
         if not indices:return
         self.record()
         for i in indices:
@@ -1092,7 +1109,15 @@ class Studio(QMainWindow):
         job.deleteLater()
         if isinstance(job.result,Exception):return self.error(job.result)
         self.p,self.path = job.p,job.path
+        self.previous=None
+        self.pause()
         missing=job.result[2].follow(self.p['lights'])
+        variants=self.p['variants'].values()
+        variant_boxes=job.result[2].surface_boxes(job.result[0],{k for v in variants for k in v['surfaces']})
+        for variant in variants:
+            job.result[2].follow(variant['lights'])
+            for key,surface in variant['surfaces'].items():
+                if key in variant_boxes:surface['box']=variant_boxes[key]
         surfaces=self.p['surfaces']
         boxes=job.result[2].surface_boxes(job.result[0],surfaces)
         for key,s in surfaces.items():
@@ -1121,6 +1146,7 @@ class Studio(QMainWindow):
         self.cut.setValue(self.cut.maximum())
         self.slice(self.cut.value())
         self.refresh(0)
+        if self.transport.isChecked():self.seek.setValue(0)
         self.bake_state()
         self.dirty = job.modified
         if self.view.error or issues:self.notify(self.view.error or '; '.join(issues))
@@ -1143,6 +1169,7 @@ class Studio(QMainWindow):
         self.list.setCurrentRow(min(index,self.list.count()-1))
         self.list.blockSignals(False)
         self.select(self.list.currentRow())
+        self.update_director()
 
     def toggle_light(self,index,key):
         self.list.setCurrentRow(index)
@@ -1161,10 +1188,11 @@ class Studio(QMainWindow):
         self.heading.setToolTip(l['name'])
         self.typeicon.setPixmap(icon(KINDS[l['kind']],l['color']).pixmap(32,32))
         self.typename.setText(lighting.TYPES[l['kind']])
+        if l.get('keys'):self.typename.setText(f"Ключей: {len(l['keys'])} · F6")
 
     def current(self):
         i = self.list.currentRow()
-        if self.p and i>=0:return self.p['lights'][i]
+        if self.p and 0<=i<len(self.p['lights']):return self.p['lights'][i]
 
     def select(self, index):
         self.arm(None)
@@ -1172,11 +1200,13 @@ class Studio(QMainWindow):
         self.view.selected=-1
         self.view.update()
         l = self.current()
-        self.lightpanel.setEnabled(bool(l))
+        self.sync_keys()
+        editable=bool(l) and not self.locked()
+        self.lightpanel.setEnabled(editable)
         self.lightpanel.setVisible(bool(l))
-        self.deletebtn.setEnabled(bool(l))
-        self.copybtn.setEnabled(bool(l))
-        self.transform.setEnabled(bool(l))
+        self.deletebtn.setEnabled(editable)
+        self.copybtn.setEnabled(editable)
+        self.transform.setEnabled(editable)
         directed=bool(l and l['kind'] not in (0,6))
         area=bool(l and l['kind'] in lighting.AREA)
         self.scalebtn.setEnabled(area)
@@ -1319,7 +1349,7 @@ class Studio(QMainWindow):
 
     def edit(self,k,v,env=False):
         target = self.p if env else self.current()
-        if self.syncing or not target:return
+        if self.syncing or not target or (not env and self.locked()):return
         if not self.scrubbing:self.record()
         if k in self.sliders and (self.sliders[k].isSliderDown() or self.captions[k].start is not None):
             self.scrubbing=True
@@ -1335,7 +1365,7 @@ class Studio(QMainWindow):
         self.changed()
 
     def coordinate(self,k,i,v):
-        if not self.syncing and self.current():
+        if not self.syncing and self.current() and not self.locked():
             self.record()
             l=self.current()
             value=v-self.p['bounds'][i]
@@ -1379,7 +1409,7 @@ class Studio(QMainWindow):
             self.tabs.setCurrentIndex(1)
             self.view.selected = index
             item=self.object_items[index]
-            self.objects.setCurrentItem(item)
+            if self.objects.currentItem() is not item:self.objects.setCurrentItem(item)
             self.objects.scrollToItem(item)
             self.detail.setText(self.view.data[2][index][0]+'\n'+ '   '.join(f'{v:.2f}' for v in np.add(pos,self.p['bounds'][:3])))
         self.view.update()
@@ -1403,6 +1433,30 @@ class Studio(QMainWindow):
         self.place=None
         self.pick(i,objects[i][1])
         self.edit_surface()
+
+    def copy_material(self):
+        if not self.p or self.view.selected<0:return self.notify('Выберите объект с материалом')
+        key=self.view.data[2].ids[self.view.selected]
+        material=self.p['surfaces'].get(key)
+        if not material:return self.notify('У выбранного объекта нет настроенного материала')
+        self.material_copy={k:v for k,v in material.items() if k not in ('name','box')}
+        self.notify('Материал скопирован. Выделите объекты с Ctrl в дереве геометрии.')
+
+    def paste_material(self):
+        if not self.p or self.job:return
+        if not hasattr(self,'material_copy'):return self.notify('Сначала скопируйте материал')
+        objects=self.view.data[2]
+        indices=[item.data(0,Qt.UserRole) for item in self.objects.selectedItems() if not item.isHidden()]
+        targets={objects.ids[i]:objects[i][0] for i in indices if i is not None and objects.ids[i]}
+        if not targets:return self.notify('Выберите объекты в дереве геометрии')
+        boxes=objects.surface_boxes(self.view.data[0],targets)
+        if not boxes:return
+        self.record()
+        for key,box in boxes.items():
+            self.p['surfaces'].pop(key,None)
+            self.p['surfaces'][key]=dict(self.material_copy,name=targets[key],box=box)
+        self.changed()
+        self.notify(f'Материал нанесён на объекты: {len(boxes)} · Ctrl+Z для отмены')
 
     def edit_surface(self):
         if not self.p or self.job or self.view.selected<0:return self.notify('Выберите объект в 3D или в дереве')
@@ -1464,6 +1518,32 @@ class Studio(QMainWindow):
             change('finish',name)
             for field,v in zip(fields,lighting.FINISHES[name]):field.setValue(v)
         finish.activated.connect(set_finish)
+        library=row(layout)
+        saved=QComboBox()
+        saved.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+        library.addWidget(saved,1)
+        presets=json.loads(self.settings.value('materialPresets','{}'))
+        def refresh_presets():
+            saved.clear()
+            saved.addItems(['Мои материалы',*presets])
+        def save_preset():
+            name,ok=QInputDialog.getText(dialog,'Материал','Название')
+            name=name.strip()
+            if not ok or not name:return
+            presets[name]={k:value.get(k,'Обычный') for k in ('finish','tint','glow','shine','roughness')}
+            self.settings.setValue('materialPresets',json.dumps(presets,ensure_ascii=False))
+            refresh_presets()
+        def apply_preset(index):
+            if index<1:return
+            preset=list(presets.values())[index-1]
+            change('finish',preset['finish'])
+            finish.setCurrentIndex(list(lighting.FINISHES).index(preset['finish']))
+            change('tint',preset['tint'])
+            swatch(tint,preset['tint'])
+            for field,key in zip(fields,('glow','shine','roughness')):field.setValue(preset[key])
+        refresh_presets()
+        saved.activated.connect(apply_preset)
+        button(library,'Сохранить…',save_preset)
         actions=QHBoxLayout()
         layout.addLayout(actions)
         button(actions,'Сбросить',lambda:dialog.done(2))
@@ -1497,7 +1577,8 @@ class Studio(QMainWindow):
         details=[f'{len(mesh):,} граней · {len(images)} текстур · {len(objects)} объектов',
                  f'Скрытых граней: {stats["buried"]} · Анимаций: {len(objects.animations)} · Карт свечения: {len(objects.emissive)}',
                  f'Геометрия и пиксели в памяти: {(mesh.nbytes+images.nbytes)/2**20:.1f} МБ',
-                 f'Активных источников и зон: {sum(bool(l["enabled"]) for l in self.p["lights"])}']
+                 f'Активных источников и зон: {len(sequence.active(self.p))}',
+                 f'Ключи света: {sum(len(l.get("keys",[])) for l in sequence.active(self.p))}']
         if not lighting.can_interpolate(self.p):
             details.append('ZIP: Баланс · для бликов материалов нужны нормали поверхности')
         elif self.fast_zip.isChecked():
@@ -1515,6 +1596,7 @@ class Studio(QMainWindow):
         QMessageBox.information(self,'Диагностика сцены','\n'.join(details))
 
     def attach(self):
+        if self.locked():return
         if not self.current() or self.view.selected<0:return self.notify('Выберите источник, затем объект в 3D')
         objects=self.view.data[2]
         i=self.view.selected
@@ -1525,6 +1607,7 @@ class Studio(QMainWindow):
         self.notify('Привязка к '+objects[i][0]+' · обновление при чтении мира')
 
     def detach(self):
+        if self.locked():return
         if self.current() and self.current().get('anchor'):
             self.record()
             for key in ('anchor','anchor_center'):self.current().pop(key)
@@ -1604,14 +1687,14 @@ class Studio(QMainWindow):
         self.changed()
 
     def duplicate(self):
-        if self.current():
+        if self.current() and not self.locked():
             new=deepcopy(self.current())
             new['name']+=' · копия'
             for key in ('pos','target'):new[key][0]+=.25
             self.add(new['kind'],new)
 
     def remove(self):
-        if self.current():
+        if self.current() and not self.locked():
             self.record()
             i = self.list.currentRow()
             self.p['lights'].pop(i)
@@ -1706,6 +1789,9 @@ class Studio(QMainWindow):
         except Exception as exc:self.error(exc)
 
     def build_pack(self,path):
+        solo=[r['title'] for r in lighting.locations(self.p) if r.get('solo') is not None]
+        if solo and QMessageBox.question(self,'Соло','Будет экспортирован только изолированный слой в локациях: '
+                +', '.join(solo)+'. Продолжить?')!=QMessageBox.Yes:return
         try:stats,warnings=lighting.budget(self.p,self.fast_zip.isChecked())
         except ValueError as exc:return self.error(exc)
         if warnings and QMessageBox.question(self,'Нагрузка на видеокарту',

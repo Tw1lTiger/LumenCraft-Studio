@@ -415,7 +415,7 @@ def buried_faces(mesh,images,objects):
     low=faces.min(axis=(1,2))
     high=faces.max(axis=(1,2))
     full=((high-low==1).all(axis=1)&(low==np.floor(low)).all(axis=1)
-          &(low>=0).all(axis=1)&(high<=96).all(axis=1)
+          &(low>=0).all(axis=1)&(high<=world.MAX_AXIS).all(axis=1)
           &((faces==low[:,None,None,:])|(faces==high[:,None,None,:])).all(axis=(1,2,3))
           &solid[mesh[candidates,0,5].astype(int)].reshape(-1,6).all(axis=1))
     normal=(centers-low[:,None,:]-.5)*2
@@ -442,12 +442,14 @@ def load(folder,bounds,jar,packs=(),dimension='overworld'):
     world.player(folder)
     low=np.array(bounds[:3])
     high=np.array(bounds[3:])+1
-    if min(high-low)<1 or max(high-low)>96 or np.prod(high-low)>65536:
-        raise ValueError('Область: до 96 блоков на сторону и 65 536 блоков по объёму.')
+    if not world.fits(high-low):
+        raise ValueError(f'Область: до {world.MAX_AXIS} блоков на сторону и {world.MAX_VOLUME} по объёму.')
     objects=Objects()
     arrays=[]
+    used=0
     stats=Counter()
     def add(name,faces,offset,matrix=None,display=False,identity=None):
+        nonlocal used
         f=faces.copy()
         if matrix is not None:f[:,:,:3]=f[:,:,:3]@matrix.T
         f[:,:,:3]+=offset-low
@@ -458,7 +460,16 @@ def load(folder,bounds,jar,packs=(),dimension='overworld'):
         objects.ids.append(identity)
         if identity:objects.centers[identity]=objects[-1][1]
         objects.materials.append(set(f[:,0,5].astype(int)))
-        arrays.append(np.concatenate((f,np.full((*f.shape[:2],1),len(objects)-1)),axis=2).astype('f4'))
+        # Write directly into contiguous batches instead of a separate allocation
+        # and a double-precision concatenate for every block and Display.
+        if not arrays or used+len(f)>len(arrays[-1]):
+            if arrays:arrays[-1]=arrays[-1][:used]
+            arrays.append(np.empty((max(8192,len(f)),4,7),dtype='f4'))
+            used=0
+        batch=arrays[-1][used:used+len(f)]
+        batch[:,:,:6]=f
+        batch[:,:,6]=len(objects)-1
+        used+=len(f)
         stats['display' if display else 'blocks']+=1
     with Assets(jar,packs) as source:
         models=Models(source)
@@ -514,7 +525,9 @@ def load(folder,bounds,jar,packs=(),dimension='overworld'):
         names={i:str(k) for k,i in models.tex.items()}
         objects.materials=[', '.join(names.get(i,'?') for i in sorted(ids)) for ids in objects.materials]
     if not arrays:raise ValueError('В выделении нет видимых объектов.')
+    arrays[-1]=arrays[-1][:used]
     mesh=np.concatenate(arrays)
+    arrays.clear()
     if not np.isfinite(mesh).all():raise ValueError('Неверная трансформация в сохранении.')
     images=np.stack(models.layers)
     objects.buried=buried_faces(mesh,images,objects)

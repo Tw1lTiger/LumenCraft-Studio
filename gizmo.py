@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QWidget
 from skin import AXES, ACCENT, COAL, INK, KINDS, icon
 from scene import rotation
 import lighting
+import sequence
 
 ANGLES=np.linspace(0,2*math.pi,121)
 CIRCLE=np.array([np.cos(ANGLES),np.sin(ANGLES)])
@@ -40,12 +41,12 @@ class Handles(QWidget):
             return size+q[:2]/q[3]*size*[1,-1]
         marks={}
         for i,l in enumerate(v.project['lights']):
-            if not l.get('visible',True):continue
+            if not l.get('visible',True) or not sequence.visible(v.project,l) or sequence.locked(v.project,l):continue
             pos=project(l['pos'])
             if pos is not None:marks[i]=pos
         if self.index<0 or self.index>=len(v.project['lights']):return marks,{},None
         light=v.project['lights'][self.index]
-        if not light.get('visible',True):return marks,{},None
+        if self.index not in marks:return marks,{},None
         target=project(light['target']) if light['kind'] not in (0,6) else None
         if self.mode in ('rotate','scale'):return marks,{},target
         pivot=target if self.mode=='target' else marks.get(self.index)
@@ -101,6 +102,7 @@ class Handles(QWidget):
     def frame(self):
         if self.isHidden() or self.mode not in ('pos','scale') or self.index<0:return {}
         light=self.view.project['lights'][self.index]
+        if sequence.locked(self.view.project,light) or not sequence.visible(self.view.project,light):return {}
         if light['kind'] not in lighting.AREA or not light.get('visible',True):return {}
         n=np.subtract(light['target'],light['pos'])
         n=n/np.linalg.norm(n) if np.linalg.norm(n)>.0001 else np.array([0.,-1.,0.])
@@ -154,6 +156,7 @@ class Handles(QWidget):
         index,key,axis=handle
         v=self.view
         l=v.project['lights'][index]
+        if sequence.locked(v.project,l) or not sequence.visible(v.project,l):return
         eye,f,r,u=v.basis()
         if key=='size':
             _,jac,depth_gradient=self.frame()[axis]

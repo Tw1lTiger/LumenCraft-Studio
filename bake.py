@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import numpy as np
+import sequence
 
 WORKER=Path(__file__).with_name('cycles_worker.py')
 PRESETS={'Черновик':(24,2),'Обычный':(48,8),'Крупный план':(80,24)}
@@ -31,11 +32,11 @@ def digest(obj):
 
 
 def sources(row):
-    return [l for l in row['lights'] if l['enabled'] and l['kind']<6]
+    return [l for l in sequence.active(row) if l['kind']<6]
 
 
 def signature(row):
-    exclude={'name','visible','linked','volume','scatter','group','locked','pulse','speed','softness','anchor','anchor_center'}
+    exclude={'name','visible','linked','volume','scatter','group','locked','pulse','speed','softness','anchor','anchor_center','keys','layer'}
     return digest([row['bounds'],[{k:v for k,v in l.items() if k not in exclude}
                    for l in sources(row)]])
 
