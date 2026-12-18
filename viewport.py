@@ -80,7 +80,7 @@ uniform vec2 lcScreen;
     gl_Position=''')
     fs=FS_TEMPLATE.replace('#version 330',header)
     fs=fs.replace('/*LIGHTING*/',fragment).replace('lcShade(base,p,eye)',f'lcShade(base,p,eye,{origin})')
-    return ctx.program(vertex_shader=vs,fragment_shader=fs),bool(vertex)
+    return ctx.program(vertex_shader=vs,fragment_shader=fs),bool(vertex) and lighting.can_interpolate(project)
 
 
 def unit(v):return v/max(1.e-8,np.linalg.norm(v))

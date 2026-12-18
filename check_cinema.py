@@ -135,6 +135,21 @@ def run():
             p['surfaces'][key].update(finish=name,glow=glow,shine=shine,roughness=roughness)
             v.grabFramebuffer()
             assert not v.game_error and v.game_fast==bool(not shine),v.game_error
+        # A distant glossy room must not change the selected room's shading,
+        # and a matte neighbour must not switch off local reflections.
+        other=lighting.project(world.SAMPLE,[100,0,100,102,2,102])
+        with patch('viewport.time.monotonic',return_value=1.4):
+            for shine in (0.,1.):
+                p['surfaces'][key]['shine']=shine
+                alone=v.grabFramebuffer()
+                other['surfaces']['test']=dict(p['surfaces'][key],shine=1.-shine)
+                p['locations']=[lighting.location(other)]
+                for order in (0,1):
+                    p['active']=order
+                    together=v.grabFramebuffer()
+                    assert not v.game_error and v.game_fast==bool(not shine),v.game_error
+                    assert together==alone
+                p.update(locations=[],active=0)
         assert v.ctx.error=='GL_NO_ERROR'
         print('PASS: Text Display, tree, water, glass, materials, history, optics, ZIP and shaders')
         application.exit(0)

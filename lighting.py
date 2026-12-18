@@ -353,7 +353,7 @@ vec4 lcRead(int i,int k){
 }
 '''+SHADER+header+'''
     if(any(lessThan(p,vec3(-.001)))||any(greaterThan(p,lcSize+.001)))return albedo;
-    return lcLocal(albedo,p,eye,n,lcSize,lcEnv,lcFog,0,lcCount,lcSurfaces,0,lcGrid,lcGrade,lcAir,lcFx,vec4(0.),vec3(0.));
+    return lcLocal(albedo,p,eye,n,lcSize,lcEnv,lcFog,0,lcCount,lcSurfaces,0,lcGrid,lcGrade,lcAir,lcFx,vec4(0.),vec3(0.),false);
 }
 '''
     def vec(v):return f'vec{len(v)}('+','.join(f'{t:.7f}' for t in v)+')'
@@ -394,6 +394,8 @@ vec4 lcRead(int i,int k){
     functions=[]
     animated=[]
     for area,row in enumerate(locations(p)):
+        interpolated=stage=='fsh' and can_interpolate(row)
+        if stage=='vsh' and not can_interpolate(row):continue
         count,data=params(row)
         start=len(values)//STRIDE
         base=len(probes)
@@ -402,17 +404,17 @@ vec4 lcRead(int i,int k){
         tracks={}
         for i,lamp in enumerate(sequence.active(row)):
             if not lamp.get('keys'):continue
-            if stage=='fsh' and (lamp['kind'] not in (1,2) or not has_beams(row) or lamp['volume']<=0):continue
+            if interpolated and (lamp['kind'] not in (1,2) or not has_beams(row) or lamp['volume']<=0):continue
             name=f'lcTrack{area}_{i}'
             tracks[i]=name
             functions.append(sequence.function(name,lamp['keys'],vec))
-            if not stage:animated.append(f'case {start+i}:return {name}();')
+            if not interpolated and stage!='vsh':animated.append(f'case {start+i}:return {name}();')
         shafts=beams(records(data)[:count],row,atlas,tracks)
-        if atlas and stage!='fsh':compact_bake(row,data,atlas,probes,faces)
+        if atlas and not interpolated:compact_bake(row,data,atlas,probes,faces)
         table=records(data)
         if stage=='vsh':
             table=table[:count]
-        elif stage=='fsh':
+        elif interpolated:
             table=table[count:]
             count=0
         values.extend(vec(v) for v in table.reshape(-1,4))
@@ -435,7 +437,7 @@ vec4 lcRead(int i,int k){
         if(all(greaterThanEqual(localPos,vec3(-.001))) && all(lessThanEqual(localPos,{size}+.001))){{
             {setup}
             {shafts}
-            return lcLocal(albedo,localPos,eye+delta,n,{size},lcEnv,lcFog,{start},{start+count},{len(row['surfaces'])},{base},{vec(data["lcGrid"])},lcGrade,lcAir,lcFx,lcLens,lcFx.x>0.?shafts:vec3(0.));
+            return lcLocal(albedo,localPos,eye+delta,n,{size},lcEnv,lcFog,{start},{start+count},{len(row['surfaces'])},{base},{vec(data["lcGrid"])},lcGrade,lcAir,lcFx,lcLens,lcFx.x>0.?shafts:vec3(0.),{str(interpolated).lower()});
         }}
     }}
 ''')
@@ -551,13 +553,13 @@ def once(text,needle,repl):
 
 def can_interpolate(p):
     # Highlights need per-fragment normals, which terrain vertices don't supply.
-    return not any(s['shine'] for r in locations(p) for s in r['surfaces'].values())
+    return not any(s['shine'] for s in p['surfaces'].values())
 
 
 def game_sources(p,fast):
     if len({row['dimension'] for row in locations(p)})>1:
         raise ValueError('Соберите измерения отдельно: шейдер различает области только по координатам.')
-    fast=fast and can_interpolate(p)
+    fast=fast and any(can_interpolate(row) for row in locations(p))
     code=shader(p,'fsh' if fast else '')
     vertex_code=shader(p,'vsh') if fast else ''
     return vertex_code,code,screen_files(p)
@@ -572,7 +574,8 @@ def budget(p,fast):
     warnings=[]
     if size>128*1024:warnings.append('Большой шейдер: разделите локации на несколько ZIP.')
     if beams>24:warnings.append('Много лучей: уменьшите яркость ненужных до нуля.')
-    if not vertex and max(counts)>16:warnings.append('Более 16 источников на пиксель. Для режима FPS отключите блики.')
+    if any(n>16 and not (vertex and can_interpolate(r)) for n,r in zip(counts,rows)):
+        warnings.append('Более 16 источников на пиксель. Для режима FPS отключите блики.')
     return [f'Максимум источников в локации: {max(counts)} · Лучей в ZIP: {beams}',
             f'Код освещения: {size/1024:.1f} КиБ · Проходов по кадру: {2 if focus else 0}'],warnings
 

@@ -248,7 +248,7 @@ class Studio(QMainWindow,Director):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   1.0 RC4 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   1.0 RC5 · Java 26.4')
         self.preview_process=None
         self.preview_timer=QTimer(self)
         self.preview_timer.timeout.connect(self.check_preview)
@@ -1944,7 +1944,7 @@ class Studio(QMainWindow,Director):
             dialog.setLabelText('Копирование мира и сборка тестового ZIP…')
             job.sandbox=sandbox
         job.project,job.jar,job.path=deepcopy(self.p),self.jar,path
-        job.fast=self.fast_zip.isChecked() and lighting.can_interpolate(self.p)
+        job.fast=self.fast_zip.isChecked()
         job.progress.connect(dialog.setValue)
         job.finished.connect(dialog.accept)
         dialog.canceled.connect(job.requestInterruption)

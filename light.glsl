@@ -119,8 +119,19 @@ float lcShadow(vec3 v,vec3 axis,vec3 right,vec3 up,vec2 extent,float kind,int st
 #endif
         vec2 w=mix(1.-fract(xy),fract(xy),vec2(bit));
         float bias=.025+min(.12,d*.6/float(res));
-        sum+=w.x*w.y*(1.-smoothstep(hit+bias,hit+bias+.008+softness*.14,d));
+        float transition=.008+softness*.14;
+#ifdef LC_COMPACT
+        // A four-texel window map cannot resolve individual blocker steps.
+        if(kind==2.)transition+=softness*min(.8,max(extent.x,extent.y)*.5);
+#endif
+        sum+=w.x*w.y*(1.-smoothstep(hit+bias,hit+bias+transition,d));
     }
+#ifdef LC_COMPACT
+    if(kind==2. && softness>0.){
+        float edge=max(abs(uv.x),abs(uv.y));
+        return mix(sum,1.,smoothstep(1.-.35*softness,1.,edge));
+    }
+#endif
     return mix(step(.5,sum),sum,softness);
 }
 float lcFogDistance(vec3 eye,vec3 dir,float endRay,vec3 ext,bool box){
@@ -147,7 +158,7 @@ float lcRand(vec2 cell){
     return fract((h.x+h.y)*h.z);
 }
 vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFog,int first,int last,
-             int surfaces,int base,vec4 grid,vec4 grade,vec4 air,vec4 fx,vec4 lens,vec3 shafts){
+             int surfaces,int base,vec4 grid,vec4 grade,vec4 air,vec4 fx,vec4 lens,vec3 shafts,bool interpolated){
     vec3 ray=p-eye;
     float distanceToEye=max(length(ray),.0001);
     vec3 dir=ray/distanceToEye;
@@ -173,16 +184,19 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
     vec3 normal=vec3(0.);
     float jitter=.5;
 #endif
+    vec3 col;
+    vec4 localFog=vec4(0.);
 #ifdef LC_INTERPOLATE
-    vec3 col=albedo*(lcMultiplier*(finish==3.?.25:1.)+material.z)+lcAdditive.rgb;
-    vec4 localFog=lcVolume;
-#else
+    if(interpolated){
+        col=albedo*(lcMultiplier*(finish==3.?.25:1.)+material.z)+lcAdditive.rgb;
+        localFog=lcVolume;
+    }else{
+#endif
     vec3 surfaceColor=albedo;
     albedo*=finish==3.?.25:(finish==2.?.48:1.);
     vec3 result=albedo*lcEnv.x*vec3(1.,.9,.85)+surfaceColor*material.z;
     if(grid.w>0.)result+=albedo*air.w*lcBounce(base,p/lcSize,ivec3(grid.xyz));
     vec3 mist=vec3(0.);
-    vec4 localFog=vec4(0.);
     for(int i=first;i<last;i++){
 #ifdef LC_VERTEX
         vec4 a,b,c,shape,frame,tuning,anim;
@@ -331,15 +345,17 @@ vec3 lcLocal(vec3 albedo,vec3 p,vec3 eye,vec3 n,vec3 lcSize,vec2 lcEnv,vec3 lcFo
     lcVolume=localFog;
     return result;
 #else
-    vec3 col=result+mist;
+    col=result+mist;
 #endif
+#ifdef LC_INTERPOLATE
+    }
 #endif
 #ifndef LC_VERTEX
     if(fx.y>0.)shafts*=1.+fx.y*sin(dot(p,vec3(12.,18.,21.))+lcTime)*jitter;
     col+=shafts;
     col=min(col,vec3(.8))+.2*(1.-exp(-5.*max(vec3(0.),col-.8)));
 #ifdef LC_INTERPOLATE
-    float haze=lcAdditive.a;
+    float haze=interpolated?lcAdditive.a:lcHaze(eye,dir,distanceToEye,lcSize,air,lcEnv.y,p.y);
 #else
     float haze=lcHaze(eye,dir,distanceToEye,lcSize,air,lcEnv.y,p.y);
 #endif
