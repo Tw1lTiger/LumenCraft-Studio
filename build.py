@@ -6,6 +6,7 @@ Result:               dist/LumenCraft.exe
 import subprocess
 import sys
 import shutil
+from importlib.metadata import distribution
 from zipfile import ZipFile,ZIP_DEFLATED
 from pathlib import Path
 
@@ -61,11 +62,25 @@ def main(dist='dist'):
 def package(exe):
     installer=exe.parent/'install.cmd'
     shutil.copy2(ROOT/'install.cmd',installer)
+    notices=exe.parent/'licenses'
+    notices.mkdir(exist_ok=True)
+    shutil.copy2(Path(sys.base_prefix)/'LICENSE.txt',notices/'Python.txt')
+    for name in ('numpy','Pillow','nbtlib','moderngl','glcontext'):
+        pkg=distribution(name)
+        for file in pkg.files:
+            if '.dist-info/' in str(file) and file.name.upper().startswith(('LICENSE','COPYING','NOTICE')):
+                target=notices/name/Path(*file.parts[1:])
+                target.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(pkg.locate_file(file),target)
+    for file in (ROOT/'fonts').glob('*.txt'):
+        shutil.copy2(file,notices/file.name)
+    for file in (ROOT/'licenses').glob('*.txt'):
+        shutil.copy2(file,notices/file.name)
     with ZipFile(exe.parent/'LumenCraft-Windows.zip','w',ZIP_DEFLATED) as archive:
-        for path in (exe,installer,ROOT/'README.md'):
+        for path in (exe,installer,ROOT/'README.md',ROOT/'LICENSE',ROOT/'THIRD_PARTY.md'):
             archive.write(path,path.name)
-        for path in (ROOT/'fonts').rglob('*.txt'):
-            archive.write(path,path.relative_to(ROOT))
+        for path in notices.rglob('*'):
+            if path.is_file():archive.write(path,path.relative_to(exe.parent))
 
 
 if __name__ == '__main__':
