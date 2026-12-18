@@ -116,28 +116,53 @@ def blocks(world,bounds,banners=None,dimension='overworld',biomes=None):
             yield (max(a,x)+int(i),max(b,y)+int(j),max(c,z)+int(k)),pal[window[j,k,i]]
 
 
-def overview(world,cx,cz,r=48,dimension='overworld'):
-    """Highest solid block for each column. Only read the current map window."""
-    box=(cx-r,-64,cz-r,cx+r-1,319,cz+r-1)
-    height=np.full((2*r,2*r),-1000)
-    image=np.full((2*r,2*r,3),31,dtype=np.uint8)
-    colors={'grass':(80,111,77),'leaves':(46,84,59),'water':(48,96,143),
-            'terracotta':(185,106,80),'wood':(164,116,77),'planks':(207,165,112),
-            'log':(128,97,60),'sand':(218,192,148),'snow':(212,222,231)}
-    for (a,b,c),pal,ids in sections(world,box,dimension=dimension):
-        if dimension=='the_nether' and b>=112:continue
-        solid=np.array([n not in AIR for n,_ in pal])[ids]
-        top=15-solid[::-1].argmax(axis=0)
-        k,i=np.where(solid.any(axis=0))
-        u,v=a+i-box[0],c+k-box[2]
-        ok=(u>=0)&(v>=0)&(u<2*r)&(v<2*r)
-        i,k,u,v=i[ok],k[ok],u[ok],v[ok]
-        h=b+top[k,i]
-        newer=h>height[v,u]
-        lut=np.array([next((col for key,col in colors.items() if key in n),(130,131,134)) for n,_ in pal])
-        height[v[newer],u[newer]]=h[newer]
-        image[v[newer],u[newer]]=lut[ids[top[k,i],k,i]][newer]
-    return image,height
+MAP_COLORS={'grass':(108,155,67),'leaves':(57,105,58),'water':(53,107,182),
+            'lava':(240,90,23),'bedrock':(70,69,73),'deepslate':(87,89,97),
+            'dirt':(132,92,63),'gravel':(154,143,137),'terracotta':(185,106,80),
+            'spruce':(120,81,51),'wood':(164,116,77),'planks':(207,165,112),
+            'log':(128,97,60),'sand':(218,192,148),'snow':(212,222,231),
+            'glass':(144,201,210),'bookshelf':(178,116,61),'shroomlight':(255,178,72),
+            'glowstone':(255,217,126),'torch':(255,212,84),'netherrack':(126,53,51),
+            'end_stone':(210,214,156),'obsidian':(52,42,76),'brick':(166,90,72)}
+
+
+class MapLayers:
+    """Cache nonempty sections, so scrubbing Y never reopens region files."""
+    def __init__(self,folder,cx,cz,r=48,dimension='overworld'):
+        self.size=2*r
+        box=(cx-r,-64,cz-r,cx+r-1,319,cz+r-1)
+        names={'air':0}
+        self.slabs={}
+        for (a,b,c),pal,ids in sections(folder,box,dimension=dimension):
+            lut=np.array([0 if n in AIR else names.setdefault(n,len(names)) for n,_ in pal],dtype=np.uint16)
+            if not lut.any():continue
+            if b not in self.slabs:self.slabs[b]=np.zeros((16,self.size,self.size),np.uint16)
+            x,z=a-box[0],c-box[2]
+            x0,z0=max(x,0),max(z,0)
+            x1,z1=min(x+16,self.size),min(z+16,self.size)
+            self.slabs[b][:,z0:z1,x0:x1]=lut[ids[:,z0-z:z1-z,x0-x:x1-x]]
+        self.names=list(names)
+        self.colors=np.array([next((rgb for key,rgb in MAP_COLORS.items() if key in n),
+                                   (130,131,134)) for n in names],np.uint8)
+        self.colors[0]=(31,34,40)
+
+    def slice(self,low,high):
+        height=np.full((self.size,self.size),-1000,np.int16)
+        ids=np.zeros_like(height,dtype=np.uint16)
+        for b in sorted(self.slabs,reverse=True):
+            if b>high or b+15<low:continue
+            slab=self.slabs[b][max(0,low-b):min(16,high-b+1)][::-1]
+            top=(slab!=0).argmax(axis=0)
+            visible=np.take_along_axis(slab,top[None],axis=0)[0]
+            take=(ids==0)&(visible!=0)
+            ids[take]=visible[take]
+            height[take]=min(high,b+15)-top[take]
+            if ids.all():break
+        return self.colors[ids],height,ids
+
+
+def overview(world,cx,cz,r=48,dimension='overworld',low=-64,high=319):
+    return MapLayers(world,cx,cz,r,dimension).slice(low,high)[:2]
 
 
 def uid(e):

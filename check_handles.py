@@ -165,6 +165,23 @@ def run():
     QTest.mouseRelease(m,Qt.LeftButton,Qt.NoModifier,pos+QPoint(35,50))
     assert dlg.bounds()[::2][:2]==list(m.cell(pos))
     assert dlg.bounds()[3]-dlg.bounds()[0]==7
+    # Y cuts must never move the rectangle or reset the viewport.
+    horizontal=dlg.bounds()[::3]+dlg.bounds()[2::3]
+    anchor=(m.x0,m.z0,m.scale)
+    dlg.sliders[4].setValue(-58)
+    assert dlg.levels()==(-61,-58) and dlg.bounds()[::3]+dlg.bounds()[2::3]==horizontal
+    dlg.single.click()
+    QTest.keyClick(dlg.sliders[4],Qt.Key_Right)
+    assert dlg.levels()==(-57,-57)
+    dlg.single.click()
+    assert dlg.levels()==(-61,-57)
+    dlg.box[1].setValue(-56)
+    assert dlg.levels()==(-56,-56) and dlg.sliders[4].value()==-56
+    assert anchor==(m.x0,m.z0,m.scale)
+    dlg.switch_dimension(1)
+    assert dlg.levels()==(0,0) and dlg.sliders[4].maximum()==255
+    dlg.switch_dimension(0)
+    assert dlg.sliders[1].minimum()==-64
     dlg.close()
     s.add_zone()
     a.processEvents()

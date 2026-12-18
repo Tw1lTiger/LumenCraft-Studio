@@ -248,7 +248,7 @@ class Studio(QMainWindow,Director):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   1.0 RC3 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   1.0 RC4 · Java 26.4')
         self.preview_process=None
         self.preview_timer=QTimer(self)
         self.preview_timer.timeout.connect(self.check_preview)
