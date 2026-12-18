@@ -19,22 +19,41 @@ def action(layout,text,callback):
 
 
 class Director:
+    def sync_zone(self):
+        sphere=self.p['spheres'][self.zone.currentIndex()-1]
+        for k,box in self.zone_boxes.items():
+            blocked=box.blockSignals(True)
+            box.setValue(sphere.get(k,0.)*(100 if k=='fade' else 1))
+            box.blockSignals(blocked)
+
+    def edit_zone(self,key,value):
+        if self.syncing or not self.p or self.zone.currentIndex()<1:return
+        self.record()
+        self.p['spheres'][self.zone.currentIndex()-1][key]=value/100 if key=='fade' else value
+        self.changed()
+
     def atmosphere(self):
         i=self.zone.currentIndex()-1
         return self.p['spheres'][i]['env'] if self.p and 0<=i<len(self.p['spheres']) else self.p
 
-    def add_zone(self):
+    def add_zone(self,*,copy_selected=False):
         if not self.ready():return
         self.record()
         zones=self.p['spheres']
         env={k:self.atmosphere()[k] for k in lighting.ATMOS}
-        zones.append(dict(name=f'Сфера {len(zones)+1}',enabled=True,pos=self.p['camera'][:3],radius=3.,env=env))
+        if copy_selected:
+            zone=deepcopy(zones[self.zone.currentIndex()-1])
+            zone['name']+=' · копия'
+            zone['pos'][0]+=.25
+        else:zone=dict(name=f'Сфера {len(zones)+1}',enabled=True,pos=self.p['camera'][:3],radius=3.,fade=0.,env=env)
+        zones.append(zone)
         self.zone.addItem(zones[-1]['name'])
         self.zone.setCurrentIndex(len(zones))
         self.tabs.setCurrentIndex(2)
         self.select(self.list.currentRow())
+        self.mode('pos')
         self.changed()
-        self.notify('Сфера создана у камеры. В пересечении действует последняя включённая сфера.')
+        self.notify('G — переместить сферу · B — изменить радиус · 0% — мгновенный переход')
 
     def delete_zone(self):
         if not self.ready() or self.zone.currentIndex()<1:return
@@ -78,6 +97,7 @@ class Director:
             sphere.update(name=title.text().strip() or sphere['name'],enabled=enabled.isChecked(),
                           pos=[fields[i].value()-bounds[i] for i in range(3)],radius=fields[3].value())
             self.zone.setItemText(index,sphere['name'])
+            self.sync_zone()
             self.changed()
 
     def setup_director(self,center,lights):

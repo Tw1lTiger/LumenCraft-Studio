@@ -29,7 +29,7 @@ EXTRA=dict(softness=.5,blend=.55,pulse=0.,speed=1.,emission=1.,spill=1.,falloff=
 EFFECTS=dict(glitch=0.,moving_noise=0.,flakes=0.,fall_speed=1.,flake_size=2.,screen_blur=0.)
 ENV.update(EFFECTS)
 ATMOS=('ambient','haze','fog','sky',*ENV)
-LOOK_FIELDS=(*ATMOS,'lights','surfaces','layers','solo','spheres','paint')
+LOOK_FIELDS=(*ATMOS,'lights','surfaces','layers','solo','spheres','paint','block_paint')
 LOCATION_KEYS=('bounds','camera','title','bake','cameras','dimension','variants',*LOOK_FIELDS)
 STRIDE=7
 WINDOW=dict(bars=True,bar_y=0.,bar_height=.13,bar_count=1)
@@ -78,8 +78,10 @@ def validate_location(p,variant=False):
     p.setdefault('cameras',{})
     p.setdefault('surfaces',{})
     pixels.validate(p.setdefault('paint',{}))
+    pixels.validate_blocks(p.setdefault('block_paint',{}))
     for k,v in ENV.items():p.setdefault(k,v)
     for sphere in p.setdefault('spheres',[]):
+        if not 0<=sphere.setdefault('fade',0.)<=1:raise ValueError('Плавность сферы вне диапазона')
         if (not isinstance(sphere['name'],str) or type(sphere['enabled'])!=bool or
                 len(sphere['pos'])!=3 or not np.isfinite(sphere['pos']).all() or not .05<=sphere['radius']<=256):
             raise ValueError('Неверная сфера окружения')
@@ -101,6 +103,7 @@ def validate_location(p,variant=False):
             if isinstance(state,dict):
                 state.setdefault('spheres',[])
                 state.setdefault('paint',{})
+                state.setdefault('block_paint',{})
                 for k,v in EFFECTS.items():state.setdefault(k,v)
             if not isinstance(name,str) or not name.strip() or not isinstance(state,dict) or set(state)!=set(LOOK_FIELDS):
                 raise ValueError('Неверный вариант освещения')
@@ -190,10 +193,33 @@ def rgb(s):
 
 
 def environment(p):
-    for sphere in reversed(p['spheres']):
-        if sphere['enabled'] and math.dist(p['camera'][:3],sphere['pos'])<=sphere['radius']:
-            return dict(p,**sphere['env'])
-    return p
+    result=p
+    for s in zones(p):
+        depth=s['radius']-math.dist(p['camera'][:3],s['pos'])
+        if depth<0:continue
+        width=s['radius']*s.get('fade',0.)
+        if depth>=width:
+            result=dict(result,**s['env'])
+            continue
+        t=depth/width
+        t=t*t*(3-2*t)
+        def mix(a,b):return a+(b-a)*t
+        values={}
+        for key,b in s['env'].items():
+            a=result[key]
+            if key in ('sky','fog'):
+                values[key]='#'+''.join(f'{round(mix(x,y)*255):02x}' for x,y in zip(rgb(a),rgb(b)))
+            elif key in ('steps','moving_noise'):values[key]=b if t>=.5 else a
+            else:values[key]=mix(a,b)
+        result=dict(result,**values)
+    return result
+
+
+def zone_weight(s,eye):
+    pos=','.join(f'{x:.8f}' for x in s['pos'])
+    depth=f"({s['radius']:.8f}-distance({eye},vec3({pos})))"
+    width=s['radius']*s.get('fade',0.)
+    return f'smoothstep(0.,{width:.10f},{depth})' if width>1.e-9 else f'step(0.,{depth})'
 
 
 def atmosphere(p):
@@ -397,8 +423,13 @@ vec4 lcRead(int i,int k){
         size=vec(data['lcSize'])
         setup=''.join(f'vec{len(v)} {k}={vec(v)};' for k,v in atmosphere(row).items())
         for s in zones(row):
-            setup+=f'if(distance(eye+delta,{vec(s["pos"])})<={s["radius"]:.7f}){{'
-            setup+=''.join(f'{k}={vec(v)};' for k,v in atmosphere(s['env']).items())+'}'
+            setup+='{float w='+zone_weight(s,'eye+delta')+';if(w>0.){'
+            for k,v in atmosphere(s['env']).items():
+                if k=='lcFx':
+                    setup+=f'vec4 dst={vec(v)};float grain=mix(abs(lcFx.z),abs(dst.z),w);'
+                    setup+='lcFx=vec4(w<.5?lcFx.x:dst.x,mix(lcFx.y,dst.y,w),(w<.5?lcFx.z:dst.z)<0.?-grain:grain,mix(lcFx.w,dst.w,w));'
+                else:setup+=f'{k}=mix({k},{vec(v)},w);'
+            setup+='}}'
         cases.append(f'''    {{
         vec3 delta=vec3(cameraBlock-{origin}),localPos=p+delta;
         if(all(greaterThanEqual(localPos,vec3(-.001))) && all(lessThanEqual(localPos,{size}+.001))){{
@@ -456,10 +487,12 @@ def screen_files(p):
         origin=','.join(str(v) for v in bounds[:3])
         size=','.join(str(bounds[i+3]-bounds[i]+1)+'.' for i in range(3))
         cases.append(f'{{vec3 eye=vec3(CameraBlockPos-ivec3({origin}))-CameraOffset;')
-        for s in reversed(zones(row)):
-            center=','.join(f'{v:.7f}' for v in s['pos'])
-            cases.append(f"if(distance(eye,vec3({center}))<={s['radius']:.7f})return {settings(s['env'])};")
-        cases.append(f'if(all(greaterThanEqual(eye,vec3(0.))) && all(lessThan(eye,vec3({size}))))return {settings(row)};}}')
+        cases.append(f'bool activeZone=all(greaterThanEqual(eye,vec3(0.))) && all(lessThan(eye,vec3({size})));')
+        cases.append(f'Profile result={settings(row)};')
+        for s in zones(row):
+            cases.append('{float w='+zone_weight(s,'eye')+';if(w>0.){activeZone=true;Profile nextFx='+settings(s['env'])+';'
+                         'result.lens=mix(result.lens,nextFx.lens,w);result.film=mix(result.film,nextFx.film,w);}}')
+        cases.append('if(activeZone)return result;}')
     files={}
     passes=[]
     for i,axis in enumerate(('1.,0.','0.,1.')):
@@ -535,7 +568,7 @@ def budget(p,fast):
     vertex,fragment,focus=game_sources(p,fast)
     counts=[len(sequence.active(r)) for r in rows]
     beams=fragment.count('*lcShaft(')+fragment.count('*lcShaftWindow(')
-    size=len(vertex)+len(fragment)+sum(map(len,focus.values()))
+    size=len(vertex)+len(fragment)+sum(map(len,focus.values()))+len(pixels.local_shader(rows))
     warnings=[]
     if size>128*1024:warnings.append('Большой шейдер: разделите локации на несколько ZIP.')
     if beams>24:warnings.append('Много лучей: уменьшите яркость ненужных до нуля.')
@@ -552,6 +585,7 @@ def export(p,jar,dest,progress=lambda value:None,fast=False):
     vertex_code,code,focus=game_sources(p,fast)
     fast=bool(vertex_code)
     drawings=pixels.combined(rows)
+    local=pixels.local_shader(rows)
     files={name:pixels.png(tile) for name,tile in drawings.items()}
     files.update(focus)
     marked=any(any(bytes.fromhex(tile['mask'])) for tile in drawings.values())
@@ -588,9 +622,17 @@ def export(p,jar,dest,progress=lambda value:None,fast=False):
                     src=once(src,'    gl_Position =',setup+'    gl_Position =')
                 else:
                     extra+=code
+                    if local and kind=='terrain':
+                        extra+=local
+                        end=' * vertexColor;'
+                        src=once(src,end,''';
+    vec3 lcGlow=vec3(0.);
+    lcPaint(lcPosition-CameraOffset,ivec3(CameraBlockPos),color.rgb,lcGlow);
+    color*=vertexColor;''')
                     line='fragColor = calculateFinalColor(color);'
                     src=once(src,line,line+'''
-    fragColor.rgb=lcShade(fragColor.rgb,lcPosition-CameraOffset,-CameraOffset,ivec3(CameraBlockPos));'''+(pixels.GLOW if marked else ''))
+    fragColor.rgb=lcShade(fragColor.rgb,lcPosition-CameraOffset,-CameraOffset,ivec3(CameraBlockPos));'''+(pixels.GLOW if marked else '')+
+                        ('\n    fragColor.rgb=max(fragColor.rgb,lcGlow);' if local and kind=='terrain' else ''))
                 files[path]=once(src,'void main() {',extra+'\nvoid main() {')
     with tempfile.NamedTemporaryFile(dir=dest.parent,delete=False) as f:tmp=Path(f.name)
     try:

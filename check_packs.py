@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import moderngl
+import numpy as np
 from PIL import Image
 
 import lighting,locations,scene,world
@@ -106,7 +107,7 @@ def check_beams(ctx):
 
 def check_effects(ctx,path,jar):
     p=lighting.project(world.SAMPLE,world.BOUNDS)
-    p['variants']['RC1']={k:p[k] for k in lighting.LOOK_FIELDS if k not in (*lighting.EFFECTS,'paint','spheres')}
+    p['variants']['RC1']={k:p[k] for k in lighting.LOOK_FIELDS if k not in (*lighting.EFFECTS,'paint','spheres','block_paint')}
     lighting.migrate(p)
     assert not lighting.screen_files(p)
     lamp=lighting.light(2,[1,1,1],[2,1,1])
@@ -117,11 +118,17 @@ def check_effects(ctx,path,jar):
     env.update(flakes=.75,glitch=.35,moving_noise=1,grain=.05,screen_blur=4,aperture=2)
     zone=dict(name='Зона',pos=[1,1,1],radius=1,env=env,enabled=True)
     p['spheres']=[zone,dict(zone,env=dict(env,flakes=.4))]
+    lighting.migrate(p)
     p['camera'][:3]=[2,1,1]
     assert lighting.environment(p)['flakes']==.4
     p['spheres'][1]['enabled']=False
     assert lighting.environment(p)['flakes']==.75
     p['camera'][0]+=.01
+    assert lighting.environment(p)['flakes']==0
+    zone['fade']=.5
+    p['camera'][0]=1.75
+    assert lighting.environment(p)['flakes']==.375
+    p['camera'][0]=2.
     assert lighting.environment(p)['flakes']==0
     # Keep the same local fragment in the scene while moving the eye across the boundary.
     ambient=dict(p,lights=[],haze=0.,ambient=0.)
@@ -133,14 +140,40 @@ def check_effects(ctx,path,jar):
     mask=Image.new('L',(16,16))
     mask.putpixel((2,3),4)
     p['paint'][name]=pixels.pack(Image.new('RGBA',mask.size,'white'),mask)
+    local='assets/minecraft/textures/block/stone.png'
+    base=Image.new('RGBA',mask.size,'black')
+    painted=base.copy()
+    painted.putpixel((2,3),(255,0,0,255))
+    face=np.array([[[0,0,1,0,0],[1,0,1,1,0],[1,1,1,1,1],[0,1,1,0,1]]],float)
+    p['block_paint']['block:-1,2,3']={local:pixels.block_tile(painted,mask,base,face,[0,0,0])}
+    # Draw the same UV on two neighbouring blocks. Only the first should emit.
+    program=ctx.program(vertex_shader='''#version 330
+        void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}''',
+        fragment_shader='#version 330\n'+pixels.local_shader([p])+'''
+        out vec4 frag;
+        void main(){
+            vec3 c=vec3(0.),glow=vec3(0.);
+            lcPaint(vec3(floor(gl_FragCoord.x)+2.5/16.,3.5/16.,1.),ivec3(-1,2,3),c,glow);
+            frag=vec4(glow,1.);
+        }''')
+    fbo=ctx.simple_framebuffer((2,1))
+    fbo.use()
+    vao=ctx.vertex_array(program,[])
+    vao.render(vertices=3)
+    assert fbo.read()==bytes([255,0,0,0,0,0])
+    vao.release()
+    fbo.release()
+    program.release()
     for fast in (False,True):
         lighting.export(p,jar,path,fast=fast)
         with ZipFile(path) as pack:
             compile_pack(ctx,pack,jar)
+            assert local not in pack.namelist()
             assert 'assets/minecraft/post_effect/end_of_frame.json' in pack.namelist()
             image=Image.open(BytesIO(pack.read(name)))
             assert image.getpixel((2,3))[3]==251 and image.getpixel((3,3))==(255,)*4
         row=locations.read(path)[0][0]
+        assert row['block_paint']==p['block_paint']
         assert row['paint']==p['paint'] and row['spheres']==p['spheres']
 
 

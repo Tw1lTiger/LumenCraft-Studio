@@ -166,6 +166,31 @@ def run():
     assert dlg.bounds()[::2][:2]==list(m.cell(pos))
     assert dlg.bounds()[3]-dlg.bounds()[0]==7
     dlg.close()
+    s.add_zone()
+    a.processEvents()
+    assert h.index==-2
+    start=s.p['spheres'][0]['pos'][:]
+    drag(h.layout_points()[0][-2],np.array([42,16]))
+    assert s.p['spheres'][0]['pos']!=start
+    s.undo()
+    assert s.p['spheres'][0]['pos']==start
+    s.mode('scale')
+    drag(h.frame()[1,0][0],np.array([36,0]),cancel=True)
+    assert s.p['spheres'][0]['radius']==3
+    drag(h.frame()[1,0][0],np.array([36,0]))
+    assert s.p['spheres'][0]['radius']>3
+    s.undo()
+    assert s.p['spheres'][0]['radius']==3
+    s.zone_boxes['fade'].setValue(60)
+    assert s.p['spheres'][0]['fade']==.6
+    count=len(s.p['lights'])
+    s.duplicate()
+    assert len(s.p['spheres'])==2 and s.p['spheres'][1]['fade']==.6
+    s.remove()
+    assert len(s.p['lights'])==count and len(s.p['spheres'])==1
+    s.pick_light(-2)
+    s.delete_zone()
+    assert not s.p['spheres']
     print('PASS: rotation XYZ / zoom / pan / selection / move / snap / cancel / undo / redo / aim / save / export / copy / add')
     a.exit(0)
 

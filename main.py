@@ -248,7 +248,7 @@ class Studio(QMainWindow,Director):
         super().__init__()
         self.settings=settings or QSettings('LumenCraft','Studio')
         self.scrubbing=False
-        self.setWindowTitle('LumenCraft Studio   /   1.0 RC2 · Java 26.4')
+        self.setWindowTitle('LumenCraft Studio   /   1.0 RC3 · Java 26.4')
         self.preview_process=None
         self.preview_timer=QTimer(self)
         self.preview_timer.timeout.connect(self.check_preview)
@@ -309,8 +309,8 @@ class Studio(QMainWindow,Director):
             create_menu.addAction(icon(KINDS[i]),name).triggered.connect(lambda _,k=i:self.add(k))
         self.render_menu=self.menuBar().addMenu('Свет')
         self.render_menu.addAction('Материал выбранного объекта…').triggered.connect(self.edit_surface)
-        self.render_menu.addAction('Рисовать на текстуре · F5').triggered.connect(lambda:self.paint_sprite())
-        self.render_menu.addAction('Все текстуры ресурс-пака…').triggered.connect(lambda:self.paint_sprite(True))
+        self.render_menu.addAction('Только выбранный блок · F5').triggered.connect(lambda:self.paint_sprite())
+        self.render_menu.addAction('Общая текстура · все блоки…').triggered.connect(lambda:self.paint_sprite(True))
         QShortcut('F5',self,activated=self.paint_sprite)
         self.render_menu.addAction('Копировать материал').triggered.connect(self.copy_material)
         self.render_menu.addAction('Нанести на выделенные объекты').triggered.connect(self.paste_material)
@@ -645,6 +645,23 @@ class Studio(QMainWindow,Director):
         button(zr,'+ Сфера',self.add_zone)
         self.zone_setup=button(zr,'Положение…',self.configure_zone)
         self.zone_delete=button(zr,'Удалить',self.delete_zone)
+        self.zone_fields=QWidget()
+        environment.addWidget(self.zone_fields)
+        fields=QVBoxLayout(self.zone_fields)
+        fields.setContentsMargins(0,0,0,0)
+        self.zone_boxes={}
+        for k,text,lo,hi,step in [('radius','Радиус, блоки',.05,256,.1),('fade','Плавность, %',0,100,1)]:
+            line=row(fields)
+            label(line,text)
+            box=spin(lo,hi,step,lambda v,key=k:self.edit_zone(key,v))
+            if k=='fade':
+                box.setDecimals(0)
+                box.setToolTip('0 — мгновенно. 50 — переход на внешней половине радиуса. 100 — до центра.')
+            line.addWidget(box)
+            self.zone_boxes[k]=box
+        tools=row(fields)
+        button(tools,'G · Переместить',lambda:self.mode('pos'))
+        button(tools,'B · Радиус',lambda:self.mode('scale'))
         self.menuBar().addMenu('Эффекты').addAction('Сфера у камеры').triggered.connect(self.add_zone)
         label(environment, 'Атмосфера', 'section')
         for k,text,step in [('ambient','Фоновый свет',.05),('haze','Дымка',.005)]:
@@ -739,6 +756,8 @@ class Studio(QMainWindow,Director):
     def tab_changed(self,index):
         self.inspector.setVisible(index!=2)
         self.tabs.setMinimumHeight(184 if index==2 else 154)
+        if self.p and (self.view.handles.index<=-2 or index==2 and self.zone.currentIndex()>0):
+            self.select(self.list.currentRow())
 
     def default_value(self,key):
         if key in lighting.ENV:return lighting.ENV[key]
@@ -798,7 +817,10 @@ class Studio(QMainWindow,Director):
     def record(self,before=None):
         if not self.p or self.syncing:return
         state,index=self.snapshot()
-        if before is not None:state['lights'][index].update(before)
+        if before is not None:
+            if 'sphere' in before:
+                state['spheres'][before['sphere']].update({k:v for k,v in before.items() if k!='sphere'})
+            else:state['lights'][index].update(before)
         self.history.append((state,index))
         self.history=self.history[-100:]
         self.future.clear()
@@ -825,6 +847,9 @@ class Studio(QMainWindow,Director):
         self.changed()
 
     def sync_coords(self):
+        if self.view.handles.index<=-2:
+            self.sync_zone()
+            return
         l=self.current()
         if not l:return
         self.syncing=True
@@ -834,6 +859,11 @@ class Studio(QMainWindow,Director):
         self.syncing=False
 
     def pick_light(self,index):
+        if index<=-2:
+            self.zone.setCurrentIndex(-index-1)
+            self.tabs.setCurrentIndex(2)
+            self.select(self.list.currentRow())
+            return
         self.tabs.setCurrentIndex(0)
         self.list.setCurrentRow(index)
         self.view.selected=-1
@@ -842,7 +872,7 @@ class Studio(QMainWindow,Director):
     def mode(self,key):
         if key=='scale' and not self.scalebtn.isEnabled():key='pos'
         self.scalebtn.setChecked(key=='scale')
-        if key!='pos' and not self.targetbtn.isEnabled():key='pos'
+        if key in ('target','rotate') and not self.targetbtn.isEnabled():key='pos'
         self.view.handles.mode=key
         self.movebtn.setChecked(key=='pos')
         self.targetbtn.setChecked(key=='target')
@@ -1236,7 +1266,11 @@ class Studio(QMainWindow,Director):
 
     def select(self, index):
         self.arm(None)
-        self.view.handles.index=index
+        zoned=self.tabs.currentIndex()==2 and self.zone.currentIndex()>0
+        self.view.handles.index=-1-self.zone.currentIndex() if zoned else index
+        self.zone_fields.setVisible(zoned)
+        self.transform.setVisible(not zoned)
+        if zoned:self.sync_zone()
         self.view.selected=-1
         self.view.update()
         l = self.current()
@@ -1249,7 +1283,7 @@ class Studio(QMainWindow,Director):
         self.transform.setEnabled(editable)
         directed=bool(l and l['kind'] not in (0,6))
         area=bool(l and l['kind'] in lighting.AREA)
-        self.scalebtn.setEnabled(area)
+        self.scalebtn.setEnabled(area or zoned)
         self.shape.setVisible(directed)
         kind=l['kind'] if l else -1
         self.effects.setVisible(bool(l))
@@ -1277,12 +1311,13 @@ class Studio(QMainWindow,Director):
         self.captions['width'].setText('Ширина' if area else 'Раскрытие')
         self.rows['width'].setToolTip('От центра до края в блоках' if area else 'Прирост радиуса конуса на блок пути (тангенс полуугла)')
         self.rows['height'].setToolTip('От центра до края в блоках')
-        self.targetbtn.setEnabled(directed)
-        self.rotatebtn.setEnabled(directed)
+        self.targetbtn.setEnabled(directed and not zoned)
+        self.rotatebtn.setEnabled(directed and not zoned)
         self.rotatebtn.setToolTip('Вращение света  ·  R' if directed else 'Точечный источник светит во все стороны')
         self.targetpick.setEnabled(directed)
         for j in range(3):self.coords['target',j].setEnabled(directed)
-        if not directed or (not area and self.view.handles.mode=='scale'):
+        if (zoned and self.view.handles.mode not in ('pos','scale')) or (not zoned and
+                (not directed or (not area and self.view.handles.mode=='scale'))):
             self.scalebtn.setChecked(False)
             self.view.handles.mode='pos'
             self.movebtn.setChecked(True)
@@ -1441,6 +1476,8 @@ class Studio(QMainWindow,Director):
                'scale':'B   Размер   ·   Сторона — одна ось, угол — обе   ·   Шаг ¼',
                'target':'T   Направление   ·   Переместите цель луча',
                'pos':'G   Перемещение   ·   Тяните стрелку, плоскость или центр   ·   Шаг ¼'}
+        if self.view.handles.index<=-2:
+            hints['scale']='B   Радиус сферы   ·   Тяните жёлтые квадраты   ·   Ctrl — шаг ¼'
         self.notify('Укажите точку в 3D   ·   Esc — отмена' if key else hints[self.view.handles.mode])
 
     def pick(self,index,pos):
@@ -1735,6 +1772,8 @@ class Studio(QMainWindow,Director):
         self.changed()
 
     def duplicate(self):
+        if self.view.handles.drag:return
+        if self.view.handles.index<=-2:return self.add_zone(copy_selected=True)
         if self.current() and not self.locked():
             new=deepcopy(self.current())
             new['name']+=' · копия'
@@ -1742,6 +1781,8 @@ class Studio(QMainWindow,Director):
             self.add(new['kind'],new)
 
     def remove(self):
+        if self.view.handles.drag:return
+        if self.view.handles.index<=-2:return self.delete_zone()
         if self.current() and not self.locked():
             self.record()
             i = self.list.currentRow()
@@ -1750,6 +1791,10 @@ class Studio(QMainWindow,Director):
             self.changed()
 
     def aim(self):
+        if self.view.handles.index<=-2:
+            self.view.aim(self.p['spheres'][self.zone.currentIndex()-1]['pos'])
+            self.view.setFocus()
+            return
         if self.current():
             self.view.aim(self.current()['pos'])
             self.view.setFocus()

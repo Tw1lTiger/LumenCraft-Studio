@@ -30,6 +30,21 @@ class Handles(QWidget):
         self.hover=self.drag=None
         self.snap=False
 
+    # -1 means no selection; -2, -3, ... refer to environment spheres.
+    def item(self,index):
+        p=self.view.project
+        return p['spheres'][-index-2] if index<=-2 else p['lights'][index]
+
+    def anchor(self,index):
+        pos=np.asarray(self.item(index)['pos'],float)
+        if index<=-2:
+            if self.drag and self.drag['handle'][0]==index and 'anchor_offset' in self.drag:
+                return pos+self.drag['anchor_offset']
+            eye,front,*_=self.view.basis()
+            if np.linalg.norm(pos-eye)<=self.item(index)['radius'] and (pos-eye)@front<max(.15,np.linalg.norm(pos-eye)*.86):
+                return eye+front*max(1.,self.item(index)['radius'])
+        return pos
+
     def layout_points(self):
         v=self.view
         if not v.project or self.isHidden():return {},{},None
@@ -44,16 +59,20 @@ class Handles(QWidget):
             if not l.get('visible',True) or not sequence.visible(v.project,l) or sequence.locked(v.project,l):continue
             pos=project(l['pos'])
             if pos is not None:marks[i]=pos
-        if self.index<0 or self.index>=len(v.project['lights']):return marks,{},None
-        light=v.project['lights'][self.index]
+        for j,s in enumerate(v.project['spheres']):
+            index=-2-j
+            if index!=self.index and not s['enabled']:continue
+            pos=project(self.anchor(index) if index==self.index else s['pos'])
+            if pos is not None:marks[index]=pos
         if self.index not in marks:return marks,{},None
-        target=project(light['target']) if light['kind'] not in (0,6) else None
+        light=self.item(self.index)
+        target=project(light['target']) if light.get('kind',0) not in (0,6) else None
         if self.mode in ('rotate','scale'):return marks,{},target
         pivot=target if self.mode=='target' else marks.get(self.index)
         arrows={}
         if pivot is not None:
             eye,f,r,u=v.basis()
-            rel=np.subtract(light[self.mode],eye)
+            rel=self.anchor(self.index)-eye if self.mode=='pos' else np.subtract(light[self.mode],eye)
             depth=rel@f
             # Derivative of perspective division at the selected point.
             for i in range(3):
@@ -100,7 +119,17 @@ class Handles(QWidget):
             yield normal,center
 
     def frame(self):
-        if self.isHidden() or self.mode not in ('pos','scale') or self.index<0:return {}
+        if self.isHidden() or self.mode not in ('pos','scale') or self.index==-1:return {}
+        if self.index<=-2:
+            origin=self.layout_points()[0].get(self.index)
+            if origin is None:return {}
+            eye,front,*_=self.view.basis()
+            depth=(self.anchor(self.index)-eye)@front
+            units=depth*2*math.tan(math.radians(35))/self.view.height()
+            radius=self.item(self.index)['radius']
+            span=np.clip(radius/units,30 if self.mode=='scale' else 120,.42*min(self.width(),self.height()))
+            return {d:(origin+np.array(d)*span,max(units,radius/span),None)
+                    for d in ((1,0),(-1,0),(0,1),(0,-1))}
         light=self.view.project['lights'][self.index]
         if sequence.locked(self.view.project,light) or not sequence.visible(self.view.project,light):return {}
         if light['kind'] not in lighting.AREA or not light.get('visible',True):return {}
@@ -128,7 +157,7 @@ class Handles(QWidget):
         marks,arrows,target=self.layout_points()
         if self.drag:return self.drag['handle']
         origin=marks.get(self.index)
-        if origin is not None and self.mode=='scale':
+        if origin is not None and (self.mode=='scale' or self.index<=-2):
             for side,(pt,*_) in self.frame().items():
                 if np.max(abs(mouse-pt))<=8:return self.index,'size',side
         if self.mode=='rotate' and origin is not None:
@@ -155,22 +184,26 @@ class Handles(QWidget):
     def begin(self,mouse,handle):
         index,key,axis=handle
         v=self.view
-        l=v.project['lights'][index]
-        if sequence.locked(v.project,l) or not sequence.visible(v.project,l):return
+        l=self.item(index)
+        if index>=0 and (sequence.locked(v.project,l) or not sequence.visible(v.project,l)):return
         eye,f,r,u=v.basis()
         if key=='size':
             _,jac,depth_gradient=self.frame()[axis]
             self.drag=dict(handle=handle,start=mouse,jac=jac,depth_gradient=depth_gradient,
-                           original={k:l[k] for k in ('width','height','legacy','linked')})
+                           original={'radius':l['radius']} if index<=-2 else
+                           {k:l[k] for k in ('width','height','legacy','linked')})
             self.hover=handle
             v.setCursor(Qt.ClosedHandCursor)
             return
-        base=np.array(l['pos' if key=='rotate' else key],float)
+        base=self.anchor(index) if index<=-2 else np.array(l['pos' if key=='rotate' else key],float)
         depth=(base-eye)@f
         scale=2*math.tan(math.radians(35))/v.height()
         self.drag=dict(handle=handle,start=mouse,depth=depth,
                        ray=(base-eye)/depth,front=f,right=r,up=u,scale=scale,
-                        pos=np.array(l['pos'],float),target=np.array(l['target'],float))
+                        pos=np.array(l['pos'],float),target=np.array(l.get('target',l['pos']),float))
+        if index<=-2:
+            self.drag['original']={'pos':list(l['pos'])}
+            self.drag['anchor_offset']=base-self.drag['pos']
         if key=='rotate':
             center=self.layout_points()[0][index]
             inverse=np.linalg.inv(dict(self.rings())[axis])
@@ -187,6 +220,14 @@ class Handles(QWidget):
         if key=='size':
             src=d['original']
             offset=mouse-d['start']
+            if index<=-2:
+                change=float(offset@axis)*d['jac']
+                if mods & Qt.ShiftModifier:change*=.1
+                if self.snap or mods & Qt.ControlModifier:change=round(change*4)/4
+                self.item(index)['radius']=min(256.,max(.05,src['radius']+change))
+                self.view.transformed.emit()
+                self.view.update()
+                return
             # Undo perspective division at the dragged point, not at the center.
             jac=d['jac']-np.outer(offset,d['depth_gradient'])
             delta=np.linalg.pinv(jac,rcond=.035)@offset
@@ -225,9 +266,9 @@ class Handles(QWidget):
         if self.snap or mods & Qt.ControlModifier:
             shift=np.round(shift*4)/4
         if shift@d['front']+d['depth']<.05:return
-        l=self.view.project['lights'][index]
+        l=self.item(index)
         l[key]=(d[key]+shift).tolist()
-        if key=='pos':l['target']=(d['target']+shift).tolist()
+        if key=='pos' and index>=0:l['target']=(d['target']+shift).tolist()
         self.view.transformed.emit()
         self.view.update()
 
@@ -265,14 +306,15 @@ class Handles(QWidget):
     def finish(self,cancel=False):
         if not self.drag:return
         d,self.drag=self.drag,None
-        l=self.view.project['lights'][d['handle'][0]]
+        index=d['handle'][0]
+        l=self.item(index)
         before=d.get('original') or {k:d[k].tolist() for k in ('pos','target')}
         if 'roll' in d:before['roll']=d['roll']
         if cancel:l.update(before)
         self.hover=None
         self.view.unsetCursor()
         if any(l.get(k,0.)!=before[k] for k in before):
-            self.view.committed.emit(before)
+            self.view.committed.emit(dict(sphere=-index-2,**before) if index<=-2 else before)
         self.view.transformed.emit()
         self.view.update()
 
@@ -293,11 +335,12 @@ class Handles(QWidget):
         if self.view.project.get('spheres'):
             vp=self.view.matrix()
             size=np.array([self.width(),self.height()])*.5
-            for sphere in self.view.project['spheres']:
-                if not sphere['enabled']:continue
+            for j,sphere in enumerate(self.view.project['spheres']):
+                selected=self.index==-2-j
+                if not sphere['enabled'] and not selected:continue
                 center=np.array(sphere['pos'])
                 radius=sphere['radius']
-                if np.linalg.norm(center-self.view.basis()[0])<=radius:continue
+                if not selected and np.linalg.norm(center-self.view.basis()[0])<=radius:continue
                 for axis in range(3):
                     prev=None
                     for angle in np.linspace(0,np.pi*2,65):
@@ -309,7 +352,7 @@ class Handles(QWidget):
                 mid=vp@np.r_[center,1.]
                 if mid[3]>.05:
                     q.setPen(QColor('#aadfff'))
-                    q.drawText(QPointF(*(size+mid[:2]/mid[3]*size*[1,-1])),sphere['name'])
+                    q.drawText(QPointF(*(size+mid[:2]/mid[3]*size*[1,-1]+[17,-17])),sphere['name'])
         if not self.drag:
             _,front,right,up=self.view.basis()
             center=np.array([58,self.height()-58])
@@ -347,6 +390,14 @@ class Handles(QWidget):
             q.drawEllipse(box(target,3))
         for i,p in marks.items():
             if not self.rect().adjusted(-16,-16,16,16).contains(QPointF(*p).toPoint()):continue
+            if i<=-2:
+                q.setPen(QPen(QColor(ACCENT if i==self.index else '#aadfff'),2))
+                q.setBrush(QColor(COAL))
+                q.drawEllipse(box(p,12))
+                q.drawEllipse(box(p,5))
+                if i==self.index:
+                    q.drawText(QPointF(*(p+[17,28])),f"R {self.item(i)['radius']:.2f}")
+                continue
             l=self.view.project['lights'][i]
             q.setOpacity(1. if l['enabled'] or i==self.index else .55)
             q.setBrush(QColor(COAL))
@@ -388,12 +439,12 @@ class Handles(QWidget):
         if self.drag:
             idx,key,axis=self.drag['handle']
             if key=='size':
-                l=self.view.project['lights'][idx]
-                text=f"{l['width']:.3f} × {l['height']:.3f}"
+                l=self.item(idx)
+                text=f"Радиус {l['radius']:.3f}" if idx<=-2 else f"{l['width']:.3f} × {l['height']:.3f}"
             elif key=='rotate':
                 text=f"{'XYZ'[axis]}   {self.drag['shown']:+.1f}°"
             else:
-                delta=np.subtract(self.view.project['lights'][idx][key],self.drag[key])
+                delta=np.subtract(self.item(idx)[key],self.drag[key])
                 text='    '.join(f'{k} {x:+.3f}' for k,x in zip('XYZ',delta))
             rect=QRectF(12,self.height()-42,q.fontMetrics().horizontalAdvance(text)+24,30)
             q.fillRect(rect,QColor(COAL))

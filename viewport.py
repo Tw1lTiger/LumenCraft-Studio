@@ -183,7 +183,7 @@ class View(QOpenGLWidget):
     def prepare_game(self,project):
         # Moving the camera never recompiles a shader. Bakes are replaced as a unit.
         key=(self.fast,project['bounds'][:3],repr([
-            ({k:v for k,v in r.items() if k not in ('camera','cameras','bake','variants','paint')},id(r['bake']))
+            ({k:v for k,v in r.items() if k not in ('camera','cameras','bake','variants','paint','block_paint')},id(r['bake']))
             for r in lighting.locations(project)]))
         if key==self.game_key:return self.game_objects
         self.release_game()
@@ -194,7 +194,7 @@ class View(QOpenGLWidget):
             for order in (self.order,self.reverse_order,self.blend_order):
                 self.game_objects.append(self.ctx.vertex_array(prog,layout,order) if order is not None else None)
             prog['emission'].value=5
-            prog['hasEmission'].value=bool(self.painted)
+            prog['hasEmission'].value=bool(self.painted or self.local_tiles)
         except Exception as exc:
             self.release_game()
             self.game_error=str(exc)
@@ -206,6 +206,7 @@ class View(QOpenGLWidget):
         self.release_game()
         mesh,images=self.data[:2]
         self.painted=pixels.preview(self.project)
+        self.local_tiles={k:v.copy() for k,v in self.project['block_paint'].items()}
         maps=dict(getattr(self.data[2],'emissive',{}))
         if self.painted:
             images=images.copy()
@@ -218,6 +219,23 @@ class View(QOpenGLWidget):
                 maps[i]=glow
                 if tint:images[i,:,:,:3]=images[i,:,:,:3]*(np.asarray(tint)/255.)
         self.painted_images=images
+        mesh,layers=pixels.local_layers(mesh,self.data[2],self.local_tiles)
+        if layers:
+            extra=[]
+            for indices,source,tile,tint in layers:
+                dest=len(images)+len(extra)
+                mesh[indices,:,5]=dest
+                image,mask=pixels.unpack(tile)
+                def resize(im):return np.array(im.resize((64,64),Image.Resampling.NEAREST))
+                changed=resize(Image.frombytes('L',image.size,bytes.fromhex(tile['changed'])))>0
+                color=resize(image)
+                if tint:color[:,:,:3]=color[:,:,:3]*(np.asarray(tint)/255.)
+                color[~changed]=images[source][~changed]
+                extra.append(color)
+                glow=color.copy()
+                glow[:,:,3]=np.rint(resize(mask)*63.75)
+                maps[dest]=glow
+            images=np.concatenate((images,np.stack(extra)))
         if self.vao:
             for obj in (self.vao,self.reverse_vao,self.order,self.reverse_order,
                         self.buffer,self.texture,self.blend_order,self.blend_vao,self.emission):
@@ -236,7 +254,7 @@ class View(QOpenGLWidget):
             atlas=np.zeros_like(images)
             for layer,image in maps.items():
                 atlas[layer]=image
-                if getattr(self.data[2],'sprites',{}).get(layer,(None,))[0] not in self.painted:
+                if layer<len(self.painted_images) and getattr(self.data[2],'sprites',{}).get(layer,(None,))[0] not in self.painted:
                     atlas[layer,:,:,3]=image[:,:,3]*.75
             self.emission=self.ctx.texture_array((64,64,len(images)),4,atlas.tobytes())
             self.emission.filter=gl.NEAREST,gl.NEAREST
@@ -312,7 +330,7 @@ class View(QOpenGLWidget):
         ctx.enable_only(gl.DEPTH_TEST)
         ctx.clear(.09,.1,.12)
         if not self.project:return
-        if self.pending or self.painted!=pixels.preview(self.project):self.upload()
+        if self.pending or self.painted!=pixels.preview(self.project) or self.local_tiles!=self.project['block_paint']:self.upload()
         if not self.vao:return
         self.face_camera()
         project=self.project if self.surface_preview is None else dict(self.project,surfaces=self.surface_preview)
